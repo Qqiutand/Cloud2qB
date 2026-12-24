@@ -298,3 +298,48 @@ class Control(TestCase):
             flow.decision(s, ["x"], None, 100 + flow.NO_UPTAKE_RETRY, 4 * MIB),
             (0, "buffer full; waiting consumer upload"),
         )
+
+    def test_dynamic_debt_window_and_fractional_room(self):
+        # Fractional room < piece_size pauses cleanly instead of returning 1 piece ("supply").
+        s = dict(eta=1.0, debt=int(508.5 * MIB), last_injected=4 * MIB, feedback_ts=10)
+        self.assertEqual(
+            flow.decision(s, ["x"], None, 60, 4 * MIB),
+            (0, "buffer full; waiting consumer upload"),
+        )
+        # Before 60s warmup: stays at 512 MiB floor, expands immediately if fast.
+        self.assertEqual(flow.debt_limit(dict(consume_bps=0, uptake_span=30)), 512 * MIB)
+        self.assertEqual(flow.debt_limit(dict(absorb_bps=6 * MIB, uptake_span=30)), 1080 * MIB)
+        # After 60s warmup: slow clamps to 256 MiB, fast expands up to 1.5 GiB.
+        self.assertEqual(flow.debt_limit(dict(absorb_bps=100 * 1024, uptake_span=65)), 256 * MIB)
+        self.assertEqual(flow.debt_limit(dict(absorb_bps=6 * MIB, uptake_span=65)), 1080 * MIB)
+        self.assertEqual(flow.debt_limit(dict(absorb_bps=12 * MIB, uptake_span=65)), 1536 * MIB)
+        # Dynamic boost scales batch size above 96 MiB on fast swarms.
+        fast_state = dict(eta=1.0, debt=0, absorb_bps=6 * MIB, uptake_span=65)
+        self.assertEqual(flow.decision(fast_state, ["x"], None, 100, 4 * MIB)[0], 45)
+
+    def test_feedback_repays_debt_beyond_window(self):
+        s = {}
+        r = {"x": dict(uploaded=10 * MIB)}
+        flow.report_delivery(s, 10, 16 * MIB, 16 * MIB, ["x"], r)
+        r["x"]["uploaded"] = 14 * MIB
+        flow.feedback(s, r, 30)
+        self.assertEqual(s["debt"], 12 * MIB)
+        self.assertAlmostEqual(s["eta"], 0.25)
+        # Past 60s WINDOW: debt still drops, while wave eta stays frozen at 0.25.
+        r["x"]["uploaded"] = 26 * MIB
+        flow.feedback(s, r, 120)
+        self.assertEqual(s["debt"], 0)
+        self.assertAlmostEqual(s["eta"], 0.25)
+
+    def test_near_finish_stall_grace(self):
+        base = dict(started_ts=0, last_progress_ts=0, buyers={'a':dict(progress=0.97)})
+        self.assertIsNone(flow.verdict(base, 14399))
+        self.assertEqual(flow.verdict(base, 14400), '放弃·临门一脚4小时无进展')
+        self.assertEqual(flow.verdict(dict(base,empty_since=0),600),'放弃·没人等')
+        self.assertIsNone(flow.verdict(dict(base,hot_orders={'local':{}}),14400))
+
+    def test_cheaters_and_completed_peers_never_extend_stall(self):
+        a = dict(started_ts=0,last_progress_ts=0, volunteers={'x':dict(cheater='rewind')},
+                 buyers={'x':dict(progress=0.999), 'seed':dict(progress=1), 'y':dict(progress=0.969)})
+        self.assertEqual(flow.top_waiter_progress(a),0.969)
+        self.assertEqual(flow.verdict(a,1800),'放弃·30分钟无进展')

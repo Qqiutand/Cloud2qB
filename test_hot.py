@@ -269,6 +269,35 @@ class HotTest(unittest.TestCase):
             for feature in ("dht", "upnp", "natpmp", "lsd", "outgoing_tcp", "outgoing_utp", "incoming_utp"):
                 self.assertFalse(params.settings["enable_" + feature])
 
+    def test_partial_ids_requires_actual_uploaded_block(self):
+        self.stage_piece(1)
+        # External completion with zero bytes uploaded by our sidecar must NEVER count as served even with partial_ids.
+        client = Client(lambda: [0, 2, 0, 0])
+        res = hot.feed(client, HASH, RAW, [JOBS[1]], self.stage, self.work, timeout=4, partial_ids={1})
+        self.assertEqual(res, [1])
+        self.assertEqual(res.served_ids, [])
+
+    def test_partial_piece_rescue_completes_real_upload(self):
+        # Verify partial_ids path works end-to-end on real libtorrent transfer too.
+        self.stage_piece(0)
+        receiver = Receiver(self.root / "rx")
+        try:
+            res = hot.feed(
+                receiver,
+                HASH,
+                RAW,
+                [JOBS[0]],
+                self.stage,
+                self.work,
+                timeout=8,
+                receiver_port=receiver.session.listen_port(),
+                partial_ids={0},
+            )
+            self.assertEqual(res, [0])
+            self.assertEqual(res.served_ids, [0])
+        finally:
+            receiver.close()
+
 
 if __name__ == "__main__":
     unittest.main()

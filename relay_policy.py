@@ -9,6 +9,7 @@ GIB = 1024**3
 MIB = 1024**2
 MAX_PROBES = 4
 MAX_DOWNLOADS = 3
+REMOTE_MAX_DOWNLOADS = 5
 HOME_RESERVE = 50 * GIB
 LOCAL_LIMIT = 256 * GIB
 COOLDOWN = 6 * 3600
@@ -27,6 +28,9 @@ BLOCKED = (
     "保存中",
 )
 CN_V6 = ("2408:", "2409:", "240e:", "240c:", "2001:da8:", "2001:250:")
+# Prefix heuristics, not a GeoIP database; never sufficient for a ban.
+FAKE_CN_V4 = ("142.86.", "142.171.", "142.4.", "107.148.", "107.172.",
+              "192.210.", "198.46.", "23.94.", "23.95.")
 PCDN = (
     "gopeed",
     "bt-scoring",
@@ -71,7 +75,7 @@ def domestic(peer):
     ip = peer_ip(peer)
     if ":" in ip:
         return ip.startswith(CN_V6)
-    return bool(ip) and str(peer.get("country_code", "")).upper() == "CN"
+    return bool(ip) and not ip.startswith(FAKE_CN_V4) and str(peer.get("country_code", "")).upper() == "CN"
 
 
 def legitimate(peer):
@@ -147,6 +151,24 @@ def rank(row):
     )
 
 
+def max_downloads(machine):
+    return REMOTE_MAX_DOWNLOADS if machine == "remote" else MAX_DOWNLOADS
+
+
+BONUS_MAX_AGE = 6 * 3600
+
+
+def bonus_slot(entry, live, now):
+    """Return a temporary slot until the first observed run ends or the grant expires."""
+    if not entry:
+        return 0, None
+    if live:
+        return 1, dict(entry, seen=True)
+    if entry.get("seen") or now - entry["granted"] > entry.get("max_age", BONUS_MAX_AGE):
+        return 0, None
+    return 1, dict(entry)
+
+
 def planned(items):
     return sum(f["size"] for f in items)
 
@@ -186,7 +208,7 @@ def capacity(machine, torrents, active, probes, free_home=None, protected=(), lo
         and not (h in protected and t.get("progress") == 1 and t["size"] == t["completed"])
         and t["total_size"] > t["completed"]
     }
-    slots = MAX_DOWNLOADS - len(ours) - len(external)
+    slots = max_downloads(machine) - len(ours) - len(external)
     if machine == "local":
         warming = (
             {h: p for h, p in probes.items() if p.get("bt_wanted") and h not in ours}
@@ -386,6 +408,7 @@ def observe(a, samples, now, baseline=False):
     a["last_sample"] = now
     current = {}
     raw = {}
+    interested = set()
     speed = 0
     for machine, peers in samples.items():
         for endpoint, peer in peers.items():
@@ -407,6 +430,14 @@ def observe(a, samples, now, baseline=False):
             if rec["domestic"]:
                 speed += int(peer.get("up_speed", 0))
             key = f"{machine}:{endpoint}"
+            received = max(0, int(peer.get("downloaded") or 0))
+            previous_dl = rec.setdefault("raw_dl", {}).get(key, 0)
+            rec["raw_dl"][key] = received
+            rec["downloaded"] = rec.get("downloaded", 0) + (
+                received - previous_dl if received >= previous_dl else received
+            )
+            if "d" in str(peer.get("flags", "")):
+                interested.add(ip)
             count = int(peer.get("uploaded", 0))
             # qBittorrent can retain the same counter when a disconnected
             # endpoint reappears. Keep its baseline even across an empty poll.
@@ -423,6 +454,9 @@ def observe(a, samples, now, baseline=False):
         if not rec or rec.get("cheater") or not progress:
             continue
         reason = progress_violation(rec, progress, a["torrent_size_bytes"])
+        if (not reason and ip in interested and 0.05 <= progress < 0.995
+                and not rec.get("downloaded") and rec["uploaded"] >= 512 * MIB):
+            reason = f"zero-share-leech(prog={progress:.1%},sent={rec['uploaded'] // MIB}MiB,dl=0B)"
         if reason:
             rec["cheater"] = reason
         elif 0.01 <= progress < 1 and first.get(ip, 1) <= 0.999:

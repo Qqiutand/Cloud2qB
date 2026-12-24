@@ -12,13 +12,20 @@ MAX_GAP = 35
 HORIZON = 300  # only defer to pure BT if external seeds alone will finish within 5 min
 PILOT = 64 * MIB
 BOOST = 96 * MIB
+MIN_UNRETURNED = 256 * MIB
 MAX_UNRETURNED = 512 * MIB
+MAX_DYNAMIC_UNRETURNED = 1536 * MIB
+DYNAMIC_HORIZON = 180
+MAX_DYNAMIC_BOOST = 256 * MIB
 NO_UPTAKE_DEBT_FLOOR = 256 * MIB
 SLOW_SECONDS = 120
-MAX_REQUESTS = 16
-PREFETCH = 20  # keep up to 36 pieces queued so 16 CDN workers never starve
+MAX_REQUESTS = 32
+PREFETCH = 24  # keep deep queue so all CDN workers fan out across uncontended files
+MIN_WORKERS = 8
+PER_FILE_CONCURRENCY = 4
 NO_UPTAKE_RETRY = 30
 GRANT_TTL = 240
+PARTIAL_STALL_SECONDS = 20
 
 
 def slope(series, field):
@@ -247,36 +254,73 @@ def report_delivery(flow, now, paid, confirmed, targets, records):
         flow["retry_after"] = now + 15
 
 
+def debt_limit(flow):
+    """Dynamic buffer ceiling: 512 MiB default until 60s observed, then clamp(256 MiB, rate * 180s, 1.5 GiB)."""
+    rate = max(0.0, float(flow.get("absorb_bps", flow.get("consume_bps", 0.0)) or 0.0))
+    scaled = int(rate * DYNAMIC_HORIZON)
+    if flow.get("uptake_span", 0) >= WINDOW:
+        return max(MIN_UNRETURNED, min(MAX_DYNAMIC_UNRETURNED, scaled))
+    return max(MAX_UNRETURNED, min(MAX_DYNAMIC_UNRETURNED, scaled))
+
+
+def torrent_debt_limit(flows):
+    flows = list(flows)
+    if not flows:
+        return MAX_UNRETURNED
+    rate = sum(
+        max(0.0, float(fl.get("absorb_bps", fl.get("consume_bps", 0.0)) or 0.0))
+        for fl in flows
+    )
+    scaled = int(rate * DYNAMIC_HORIZON)
+    mature = any(fl.get("uptake_span", 0) >= WINDOW for fl in flows)
+    floor = MIN_UNRETURNED if mature else MAX_UNRETURNED
+    return max(floor, min(MAX_DYNAMIC_UNRETURNED, scaled))
+
+
 def feedback(flow, records, now):
-    """Operational proxy tracking how quickly buffered pieces are consumed by peers."""
+    """Operational proxy tracking how quickly buffered pieces are consumed by peers.
+
+    Debt continues to be repaid past WINDOW so slow swarms never freeze with phantom debt;
+    eta still measures response efficiency within WINDOW.
+    """
     start = flow.get("feedback_ts")
     if start is None or now < start:
         return
-    if now - start > WINDOW:
-        flow["baseline"] = {}
+    baseline = flow.get("baseline", {})
+    if not baseline:
         return
-    received = sum(
-        max(0, records[ip]["uploaded"] - base)
-        for ip, base in flow.get("baseline", {}).items()
-        for _ in (0,)
-        if ip in records
-    )
-    received = max(received, flow.get("response_bytes", 0))
-    delta = max(0, received - flow.get("response_bytes", 0))
-    flow["debt"] = max(0, flow.get("debt", 0) - delta)
-    flow["response_bytes"] = received
-    flow["eta"] = received / max(1, flow.get("last_cost", 0))
+    delta = 0
+    for ip, base in list(baseline.items()):
+        if ip not in records:
+            continue
+        uploaded = records[ip]["uploaded"]
+        if uploaded < base:
+            baseline[ip] = uploaded
+            continue
+        if uploaded > base:
+            delta += uploaded - base
+            baseline[ip] = uploaded
+    if delta:
+        flow["debt"] = max(0, flow.get("debt", 0) - delta)
+    if now - start <= WINDOW:
+        received = flow.get("response_bytes", 0) + delta
+        flow["response_bytes"] = received
+        flow["eta"] = received / max(1, flow.get("last_cost", 0))
+    elif flow.get("debt", 0) == 0:
+        flow["baseline"] = {}
 
 
-def decision(flow, leaders, eta_seconds, now, piece_size):
+def decision(flow, leaders, eta_seconds, now, piece_size, debt=None, limit=None):
     if not leaders:
         return 0, "sampling"
     if eta_seconds is not None and eta_seconds <= HORIZON:
         return 0, "BT progressing"
     if now < flow.get("retry_after", 0):
         return 0, "network backoff"
-    debt = flow.get("debt", 0)
-    if debt >= MAX_UNRETURNED:
+    debt = flow.get("debt", 0) if debt is None else debt
+    cap = debt_limit(flow) if limit is None else limit
+    step = max(1, piece_size)
+    if debt >= cap or cap - debt < step:
         return 0, "buffer full; waiting consumer upload"
     if (
         debt >= NO_UPTAKE_DEBT_FLOOR
@@ -286,14 +330,31 @@ def decision(flow, leaders, eta_seconds, now, piece_size):
         anchor = flow.get("last_offer") or flow.get("feedback_ts", 0)
         if now - anchor < NO_UPTAKE_RETRY:
             return 0, "waiting peer uptake"
-    target = BOOST if flow.get("eta", 0) >= 0.5 else PILOT
-    want = max(min(MAX_REQUESTS, 8), target // max(1, piece_size))
-    room_pieces = max(1, (MAX_UNRETURNED - debt) // max(1, piece_size))
+    rate = max(0.0, float(flow.get("absorb_bps", flow.get("consume_bps", 0.0)) or 0.0))
+    boost = max(BOOST, min(MAX_DYNAMIC_BOOST, int(rate * 30)))
+    target = boost if flow.get("eta", 0) >= 0.5 else PILOT
+    want = max(min(MAX_REQUESTS, 8), target // step)
+    room_pieces = (cap - debt) // step
     return min(want, room_pieces), "supply"
 
 
 STALL_EXIT_SECONDS = 1800
 NO_CN_EXIT_SECONDS = 600
+NEAR_FINISH_PROGRESS = 0.97
+NEAR_FINISH_STALL_SECONDS = 4 * 3600
+
+
+def top_waiter_progress(a):
+    volunteers = a.get("volunteers", {})
+    return max((float(b.get("progress") or 0) for ip, b in a.get("buyers", {}).items()
+                if not volunteers.get(ip, {}).get("cheater") and float(b.get("progress") or 0) < 1),
+               default=0.0)
+
+
+def stall_limit(a):
+    if top_waiter_progress(a) >= NEAR_FINISH_PROGRESS:
+        return NEAR_FINISH_STALL_SECONDS
+    return STALL_EXIT_SECONDS
 
 
 def verdict(a, now):
@@ -306,12 +367,13 @@ def verdict(a, now):
         return "放弃·没人等"
     started = a.get("started_ts")
     last_prog = a.get("last_progress_ts")
+    limit = stall_limit(a)
     if (
         started is not None
         and last_prog is not None
-        and now - started >= STALL_EXIT_SECONDS
-        and now - last_prog >= STALL_EXIT_SECONDS
+        and now - started >= limit
+        and now - last_prog >= limit
         and not a.get("hot_orders")
     ):
-        return "放弃·30分钟无进展"
+        return "放弃·30分钟无进展" if limit == STALL_EXIT_SECONDS else "放弃·临门一脚4小时无进展"
     return None

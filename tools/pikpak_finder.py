@@ -150,7 +150,7 @@ def main() -> int:
         if not btih or btih in excluded:
             continue
         s = int(r.get("live_seeders", 0))
-        l = int(r.get("live_leechers", 0))
+        leechers = int(r.get("live_leechers", 0))
         sz = float(r.get("data_size_gb", 0.0))
         nm = str(r.get("name", ""))
         src = str(r.get("source", ""))
@@ -158,7 +158,7 @@ def main() -> int:
             continue
         nl = nm.lower()
         size_cap = 98.5 if ("duxiu_files__" in nl or "duxiu_main2__" in nl or "zlib3_files__" in nl) else args.max_gb
-        if not (1 <= s <= args.max_seeders and l >= args.min_leechers and args.min_gb <= sz <= size_cap):
+        if not (1 <= s <= args.max_seeders and leechers >= args.min_leechers and args.min_gb <= sz <= size_cap):
             continue
         cands.append(r)
 

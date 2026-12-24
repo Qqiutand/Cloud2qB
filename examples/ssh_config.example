@@ -1,0 +1,8 @@
+# Replace documentation addresses and verify the host key before first use.
+Host relay-remote
+    HostName 198.51.100.2
+    User relay-user
+    IdentityFile ~/.ssh/relay_ed25519
+    IdentitiesOnly yes
+    StrictHostKeyChecking yes
+    BatchMode yes

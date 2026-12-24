@@ -3,6 +3,7 @@
 import ipaddress
 import json
 import os
+import stat
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -17,7 +18,12 @@ elif not CONFIG_PATH.exists():
 # No configuration is needed for offline tests, --help or library imports.
 settings = {}
 if CONFIG_PATH.exists() or os.environ.get("CLOUD2QB_CONFIG"):
-    settings = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    with os.fdopen(os.open(CONFIG_PATH, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as fh:
+        attrs = os.fstat(fh.fileno())
+        if not (stat.S_ISREG(attrs.st_mode) and attrs.st_uid == os.getuid()
+                and stat.S_IMODE(attrs.st_mode) == 0o600):
+            raise PermissionError("Cloud2qB requires an owner-only 0600 configuration")
+        settings = json.load(fh)
 
 
 def project_path(value):
@@ -29,6 +35,11 @@ STATE_DIR = WORKSPACE / "relay"
 TORRENTS_DIR = WORKSPACE / "torrents"
 TOKEN_PATH = STATE_DIR / "pikpak_webseed_token"
 TRIAGE_CACHE = STATE_DIR / "swarm_triage.json"
+TRIAGE_URL = settings.get("triage_url", "")
+if TRIAGE_URL:
+    _triage = urlsplit(TRIAGE_URL)
+    if _triage.scheme != "https" or not _triage.hostname or _triage.username is not None or _triage.fragment:
+        raise ValueError("triage_url must be an HTTPS URL without credentials")
 BAN_CHEATING_PEERS = settings.get("ban_cheating_peers") is True
 DELETE_REMOTE = settings.get("delete_remote_on_graduation") is True
 PROTECTED_HASHES = {h.lower() for h in settings.get("protected_hashes", [])}

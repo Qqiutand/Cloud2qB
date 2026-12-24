@@ -153,9 +153,11 @@ def _ready(session, bind, deadline):
     return None
 
 
-def _served(session, handle, ti):
+def _served(session, handle, ti, partial_ids=()):
     # block_uploaded_alert only means queued, not sent. Require all blocks
     # and enough actual payload bytes for the entire queue, including repeats.
+    # For stalled partial pieces (qB pieceState==1), require at least one
+    # genuinely uploaded block from this sidecar.
     status = handle.status(0)
     block_size = status.block_size
     blocks = {}
@@ -169,10 +171,15 @@ def _served(session, handle, ti):
             queued += min(block_size, ti.piece_size(i) - block * block_size)
     if not block_size or status.total_payload_upload < queued:
         return set()
-    return {i for i, sent in blocks.items() if len(sent) * block_size >= ti.piece_size(i)}
+    return {
+        i
+        for i, sent in blocks.items()
+        if len(sent) * block_size >= ti.piece_size(i)
+        or (i in partial_ids and len(sent) > 0)
+    }
 
 
-def _transfer(cli, h, ti, pieces, scratch, route, deadline, receiver_port):
+def _transfer(cli, h, ti, pieces, scratch, route, deadline, receiver_port, partial_ids=()):
     bind, peer = route
     session = lt.session(_session_params(bind, peer, receiver_port is not None))
     try:
@@ -215,7 +222,7 @@ def _transfer(cli, h, ti, pieces, scratch, route, deadline, receiver_port):
             if time.monotonic() >= deadline:
                 break
             time.sleep(min(0.25, max(0, deadline - time.monotonic())))
-        return FeedResult(confirmed, _served(session, handle, ti))
+        return FeedResult(confirmed, _served(session, handle, ti, partial_ids))
     finally:
         # Destroy the session (including its disk threads) before removing scratch.
         del session
@@ -231,6 +238,7 @@ def feed(
     timeout=40,
     *,
     receiver_port=None,
+    partial_ids=(),
 ) -> list[int]:
     """Offer currently available sidecars without waiting for missing files.
 
@@ -253,4 +261,6 @@ def feed(
 
     workdir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="relay-hot-", dir=workdir) as scratch:
-        return _transfer(cli, h, ti, chain([first], pieces), scratch, route, deadline, receiver_port)
+        return _transfer(
+            cli, h, ti, chain([first], pieces), scratch, route, deadline, receiver_port, set(partial_ids)
+        )

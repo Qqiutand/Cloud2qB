@@ -16,6 +16,10 @@ import relay_history as history
 import relay_flow as flow
 import relay_delivery as delivery
 import relay_rolling as rolling
+import relay_baidu as bd
+import relay_broker as broker
+import relay_supply as supply
+import relay_capture as capture
 import relay_ai_review as ai_review
 import shutil
 from relay_policy import GIB, MIB, planned
@@ -44,6 +48,7 @@ RETIRED_FILE = TORRENTS_DIR / "retired_hashes.txt"
 
 RELAY_STATE_PATH = PIKPAK_DIR / "relay_state.json"
 COOLDOWN_PATH = PIKPAK_DIR / "probe_cooldown.json"
+BONUS_SLOTS_PATH = PIKPAK_DIR / "bonus_slots.json"
 LEDGER_JSONL = PIKPAK_DIR / "rescue_ledger.jsonl"
 LEDGER_MD = PIKPAK_DIR / "rescue_ledger.md"
 HISTORY_MD = ARCHIVE_DIR / "RESCUED_HISTORY.md"
@@ -508,7 +513,7 @@ def origin_cell(row):
 
 
 @functools.lru_cache(maxsize=1)
-def catalog(stamps):
+def catalog(stamps, bd_hashes=()):
     # Fall back to the optional catalog when a row lacks a file count.
     index = anna_index(catalog_files())
     rows = []
@@ -528,7 +533,7 @@ def catalog(stamps):
         h = r["btih"].lower()
         meta = index.get(h, {})
         owner = owners.get(folder_key_from_torrent_name(r["name"]))
-        if owner and h not in owner:
+        if owner and h not in owner and h not in bd_hashes:
             continue
         if not policy.valid_hash(h) or policy.forbidden(r) or policy.forbidden(meta):
             denied.add(h)
@@ -551,6 +556,10 @@ def catalog(stamps):
 
 
 def candidates():
+    return catalog_for_discovery(bd.settings())
+
+
+def catalog_for_discovery(readers):
     return catalog(
         (
             catalog_files(),
@@ -558,7 +567,8 @@ def candidates():
                 p.stat().st_mtime_ns if p.exists() else None
                 for p in (MANIFEST_TSV, TRIAGE_CACHE)
             ),
-        )
+        ),
+        tuple(sorted(bd.authorized_hashes(readers))),
     )
 
 
@@ -569,7 +579,40 @@ def dav_auth():
     return ps.make_auth_header(user, password)
 
 
+def refresh_triage_cache(max_age=7200):
+    """Opt-in HTTPS feed. A bad refresh never replaces the last usable snapshot."""
+    if not config.TRIAGE_URL:
+        return False
+    try:
+        if TRIAGE_CACHE.exists() and time.time() - TRIAGE_CACHE.stat().st_mtime < max_age:
+            return False
+        request = urllib.request.Request(config.TRIAGE_URL, headers={"User-Agent": "Cloud2qB/1"})
+        limit = 32 * MIB
+        with bd.direct().open(request, timeout=15) as response:
+            raw = response.read(limit + 1)
+        if len(raw) > limit:
+            return False
+        rows = json.loads(raw).get("rows")
+        if not isinstance(rows, list) or not rows:
+            return False
+        for row in rows:
+            if (not isinstance(row, dict) or not isinstance(row.get("name"), str)
+                    or not isinstance(row.get("btih"), str) or not policy.valid_hash(row["btih"].lower())):
+                return False
+            for field in ("live_seeders", "live_leechers", "num_files", "file_count"):
+                if int(row.get(field) or 0) < 0:
+                    return False
+            float(row.get("size_gb") or row.get("data_size_gb") or 0)
+        TRIAGE_CACHE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        history.atomic(TRIAGE_CACHE, raw)
+        return True
+    except (OSError, TypeError, ValueError, AttributeError, OverflowError) as exc:
+        log(f"TRIAGE unavailable: {type(exc).__name__}")
+        return False
+
+
 def discover_mypack_candidates(excluded, cooldowns):
+    refresh_triage_cache()
     raw = ps.webdav_propfind_children(
         ps.build_webdav_opener(None), ps.DEFAULT_WEBDAV_URL, dav_auth(), "/My Pack"
     )
@@ -581,25 +624,46 @@ def discover_mypack_candidates(excluded, cooldowns):
     }
     skip = excluded | config.PROTECTED_HASHES | load_retired_hashes()
     result = []
-    for h, row in candidates().items():
-        if h in skip or cooldowns.get(h, 0) > time.time():
+    readers = bd.settings()
+    try:
+        if readers.get("auto_sync") and readers.get("torrent_files"):
+            ready = supply.SupplyManager().ready(readers)
+        else:
+            ready = bd.available(readers)
+    except (OSError, ValueError, bd.ET.ParseError) as exc:
+        log(f'BD inventory unavailable: {type(exc).__name__}')
+        ready = set()
+    for h, row in catalog_for_discovery(readers).items():
+        if h in skip or cooldowns.get(h, 0) > time.time() or row["live_seeders"] >= 6:
             continue
+        # Explicit BTIH routing wins over a potentially ambiguous numeric PikPak alias.
+        if h in readers.get('allowed_hashes', ()):
+            if h in ready and bd.permitted(h, row, readers):
+                result.append(dict(row, remote_dir=bd.remote_dir_for(h, readers), cloud_source=bd.SOURCE))
+            continue
+        matched_pp = False
         for folder in (folder_key_from_torrent_name(row["name"]), row["name"]):
             remote = "/My Pack/" + folder
             if remote in paths:
                 result.append(dict(row, remote_dir=remote))
+                matched_pp = True
                 break
+        if not matched_pp and h in ready and bd.permitted(h, row, readers):
+            result.append(dict(row, remote_dir=bd.remote_dir_for(h, readers), cloud_source=bd.SOURCE))
     return sorted(
         result,
         key=lambda r: (
-            -r["live_leechers"],
             r["live_seeders"],
+            -r["live_leechers"],
             r["size_gb"],
         ),
     )
 
 
 def check_folder(a):
+    if bd.enabled(a):
+        bd.validate(a)
+        return
     folder = a["remote_dir"]
     if (
         not policy.valid_hash(a["btih"])
@@ -614,6 +678,13 @@ def check_folder(a):
 
 def register(a, files, *, use_gateway=False):
     check_folder(a)
+    if bd.enabled(a):
+        # Partial directories are intentional: only complete, exact-size books are eligible.
+        books = bd.inventory(a, files)
+        a['books'] = books
+        a['book_indexes'] = [f['index'] for f in files if Path(f['name']).stem.lower() in books
+                             and books[Path(f['name']).stem.lower()] == f['size']]
+        return bool(books)
     # The existing registration API verifies exact byte sizes by basename. Only
     # accept flat packs, where this is a one-to-one mapping with DAV paths.
     names = [f["name"] for f in files]
@@ -676,6 +747,10 @@ class QuantifiedRelayDaemon:
         self.pool = ThreadPoolExecutor(max_workers=8)
         self.dispatcher = rolling.Dispatcher(log)
         self.discover_after = 0
+        self.supply_future = None
+        self.capture_after = 0
+        self.supply = supply.SupplyManager()
+        self.supply_after = 0.0
 
     def save(self):
         self.state["protected_hashes"] = sorted(self.protected)
@@ -693,6 +768,7 @@ class QuantifiedRelayDaemon:
         t = cli.torrents()[h]
         if (
             h in self.protected
+            or 'PINNED' in str(t.get('tags', '')).upper() or t.get('pinned')
             or t["category"] != "pikpak_relay"
             or t["save_path"] != cli.save_dir
             or t["download_path"] != cli.save_dir + "/.incomplete"
@@ -710,9 +786,45 @@ class QuantifiedRelayDaemon:
         data, pikpak = (int(row.split()[0]) for row in lines)
         return data, pikpak
 
-    def capacity(self, m):
+    def bonus_grants(self):
+        """A grant can relax the slot count only; never relax disk limits."""
+        try:
+            if BONUS_SLOTS_PATH.is_symlink():
+                return {}
+            raw = json.loads(BONUS_SLOTS_PATH.read_text())
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        grants = {}
+        now = time.time()
+        for role, entry in raw.items():
+            if role not in ("local", "remote") or not isinstance(entry, dict):
+                continue
+            h = entry.get("hash")
+            if (not isinstance(h, str) or not policy.valid_hash(h) or h in self.protected
+                    or type(entry.get("granted")) not in (int, float) or not 0 < entry["granted"] <= now
+                    or type(entry.get("max_age", 1)) not in (int, float)
+                    or not 0 < entry.get("max_age", 1) <= policy.BONUS_MAX_AGE):
+                continue
+            _, updated = policy.bonus_slot(entry, h in self.active or h in self.probes, now)
+            if updated:
+                grants[role] = updated
+        if grants != raw:
+            save_json(BONUS_SLOTS_PATH, grants)
+        return grants
+
+    def bonus_pending(self):
+        return {e["hash"] for m, e in self.bonus_grants().items()
+                if e["hash"] not in self.active and (m == "local" or self.remote)}
+
+    def bonus_slot(self, m, h=None):
+        grant = self.bonus_grants().get(m)
+        return int(bool(grant and grant["hash"] not in self.active and h in (None, grant["hash"])))
+
+    def capacity(self, m, h=None):
         cli = self.client(m)
-        return policy.capacity(
+        slots, room = policy.capacity(
             m,
             cli.torrents(),
             self.active,
@@ -721,6 +833,14 @@ class QuantifiedRelayDaemon:
             self.protected,
             self.local_disk() if m == "local" else (0, 0),
         )
+        if slots == 0 and self.bonus_slot(m, h):
+            slots = 1
+        elif slots < 0:
+            # A live grant occupies its own slot. Don't stop servicing that job.
+            granted = self.bonus_grants().get(m, {}).get("hash")
+            if m in self.active.get(granted, {}).get("machines", ()):
+                slots += 1
+        return slots, room
 
     def guard_local(self):
         cost = policy.local_charge(
@@ -786,6 +906,10 @@ class QuantifiedRelayDaemon:
         log(f"REJECT {h[:10]} {why}")
 
     def probe(self, p):
+        if bd.enabled(p):
+            bd.validate(p)
+            if self.prefer_a:
+                return  # never attach a gateway to an OpenList task
         h = p["btih"]
         now = time.time()
         if h not in self.local.torrents():
@@ -921,10 +1045,12 @@ class QuantifiedRelayDaemon:
             swarm["real"] >= 1
             and (
                 swarm["cn6"] >= 1
+                or swarm["cn"] >= 1
+                or swarm["seeds"] == 0
                 or (
-                    swarm["cn"] >= 1
+                    swarm["seeds"] <= 3
                     and swarm["progress"]
-                    and swarm["progress"][0] >= 0.50
+                    and swarm["progress"][0] >= 0.85
                 )
             )
         )
@@ -979,6 +1105,9 @@ class QuantifiedRelayDaemon:
             if res.get("ok") and res["decision"] == "rescue":
                 p["ai_admit_verdict"] = "rescue"
                 p["ai_priority"] = res.get("priority", "normal")
+            elif bd.enabled(p):
+                p['ai_admit_retry'] = now + 90
+                return
             elif classic_qualified:
                 p["ai_admit_verdict"] = "rescue"
             self.save()
@@ -1016,7 +1145,7 @@ class QuantifiedRelayDaemon:
         cli = self.local
         t = self.owned(cli, h)
         if not p.get("bt_wanted"):
-            slots, room = self.capacity("local")
+            slots, room = self.capacity("local", h)
             probe_idx = p.get("probe_file_idx")
             if slots <= 0 or not room or any(f["priority"] and f["index"] != probe_idx for f in files):
                 return
@@ -1074,7 +1203,7 @@ class QuantifiedRelayDaemon:
         for m in ("local", "remote"):
             if m == "remote" and (not self.remote or p["btih"] in self.remote.torrents()):
                 continue
-            slots, budget = self.capacity(m)
+            slots, budget = self.capacity(m, p["btih"])
             if m == "local" and p.get("bt_wanted"):
                 space[m] = (1, budget + p["bt_wanted"])
             elif slots > 0 and budget:
@@ -1086,6 +1215,16 @@ class QuantifiedRelayDaemon:
         classic_ok = p["swarm"]["real"] >= 2 and p["swarm"]["cn"] >= 1
         if not classic_ok and p.get("ai_admit_verdict") != "rescue":
             raise RuntimeError("no qualifying probe")
+        if bd.enabled(p):
+            if self.prefer_a or p.get('inventory_retry', 0) > time.time():
+                return
+            if ai_review.load_deepseek_config() and not any(
+                r.get('stage') == 'admit' and r.get('ok') and r.get('decision') == 'rescue'
+                for r in p.get('ai_reviews', ())
+            ):
+                p.pop('ai_admit_verdict', None)
+                return
+            p['inventory_retry'] = time.time() + 120
         if any(a["remote_dir"] == p["remote_dir"] for a in self.active.values()):
             self.reject(p, "同一云目录已在救")
             return
@@ -1094,6 +1233,9 @@ class QuantifiedRelayDaemon:
         if not machines:
             return  # keep waiting rather than rejecting a qualified probe
         if not register(p, files, use_gateway=self.prefer_a):
+            if bd.enabled(p):
+                log(f'BD {h[:10]} no matching books; pending inventory refresh')
+                return
             self.reject(p, "云端文件不完整", True)
             return
         availability = self.local.piece_availability(h)
@@ -1171,6 +1313,7 @@ class QuantifiedRelayDaemon:
                     eligible.append(result)
             except Exception as exc:
                 log(f"PROBE {h[:10]} {exc}")
+        pending = self.bonus_pending()
         for args in sorted(
             eligible,
             key=lambda x: (
@@ -1180,7 +1323,8 @@ class QuantifiedRelayDaemon:
                 x[0]["torrent_size_bytes"],
             ),
         ):
-            self.admit(*args)
+            if not pending or args[0]["btih"] in pending:
+                self.admit(*args)
         if len(self.probes) >= policy.MAX_PROBES or time.time() < self.discover_after:
             return
         self.discover_after = time.time() + 15
@@ -1201,8 +1345,17 @@ class QuantifiedRelayDaemon:
         )
         if self.remote:
             excluded.update(self.remote.torrents())
-        for p in discover_mypack_candidates(excluded, self.cooldowns)[:count]:
+        found = discover_mypack_candidates(excluded, self.cooldowns)
+        found.sort(key=lambda row: row["btih"] not in pending)
+        for p in found[:count]:
             h = p["btih"]
+            if bd.enabled(p) and self.prefer_a:
+                continue
+            if bd.enabled(p):
+                local_slots, room = self.capacity("local", h)
+                probes = sum(not x.get('bt_wanted') for x in self.probes.values())
+                if local_slots <= probes or room < 16 * MIB:
+                    continue
             self.probes[h] = dict(p, added_ts=time.time())
             self.save()
             self.local.add_magnet(h, p["name"])
@@ -1213,13 +1366,21 @@ class QuantifiedRelayDaemon:
             self.daily,
             self.active,
             self.state["prior_downlink_bytes"],
-            self.state.get("uncertain_downlink_bytes", 0),
+            self.state.get("uncertain_downlink_bytes", 0) + capture.ledger()["reserved"],
         )
 
-    def account(self, a, n):
+    def account(self, a, n, source=None):
         if n <= 0:
             return
         day = datetime.date.today().isoformat()
+        if (source == bd.SOURCE) if source is not None else bd.enabled(a):
+            daily = self.state.setdefault('daily_baidu_pulled_bytes', {})
+            daily[day] = daily.get(day, 0) + n
+            a['baidu_pulled_bytes'] = a.get('baidu_pulled_bytes', 0) + n
+            self.save()
+            self.ledger(a, '进行中')
+            log(f"BD-PULL {a['btih'][:10]} read={n}")
+            return
         self.daily[day] = self.daily.get(day, 0) + n
         a["pulled_bytes"] = a.get("pulled_bytes", 0) + n
         self.save()
@@ -1259,6 +1420,9 @@ class QuantifiedRelayDaemon:
             pikpak_pulled_bytes=a.get("pulled_bytes", 0),
             pikpak_pulled_gib=a.get("pulled_bytes", 0) / GIB,
             daily_pikpak_pulled_bytes=self.daily.get(day, 0),
+            cloud_source=a.get('cloud_source', 'pikpak'),
+            baidu_pulled_bytes=a.get('baidu_pulled_bytes', 0),
+            daily_baidu_pulled_bytes=getattr(self, 'state', {}).get('daily_baidu_pulled_bytes', {}).get(day, 0),
             uploaded_by_ip_gib=sum(v.get("uploaded", 0) for v in records.values())
             / GIB,
             new_100_count=len(attrs),
@@ -1375,11 +1539,12 @@ class QuantifiedRelayDaemon:
         lines = [
             "# Cloud2qB 救种台账",
             "",
-            f"今天已拉 {self.daily.get(day, 0) / 1e9:.3f} GB（{day}）；Cloud2qB 精确计量累计 {sum(self.daily.values()) / 1e9:.3f} GB。共用 4 TB，下行统计不代表官方余额。",
+            f"[BD] 今日直连 {getattr(self, 'state', {}).get('daily_baidu_pulled_bytes', {}).get(day, 0) / 1e9:.3f} GB。",
+            f"PikPak 今天已拉 {self.daily.get(day, 0) / 1e9:.3f} GB（{day}）；Cloud2qB 精确计量累计 {sum(self.daily.values()) / 1e9:.3f} GB。共用 4 TB，下行统计不代表官方余额。",
             "",
             "缺片与外部覆盖均为连接样本，并非全网结论。补回数仅计实际写入且经 qB 复核的不同稀缺片，不代表别人已经收到。旧任务仅统计 B2 启用后；— 表示无证据。",
             "",
-            f"| 开始 → 结束或更新 | 机器 | 种子 / InfoHash | 安娜原种 / 磁链 / 云目录 | 开始情况 | 做种 | 反馈 η / 旧优先级 | 救前持续零可用片 | PikPak 补回片 | 外部已覆盖全部片 | 方式 | PikPak / 总大小 GiB | 当日累计 GB | 上传 GiB | 新增 100% | 结束原因 | 释放 {config.name('local')} / {config.name('remote')} GiB |",
+            f"| 开始 → 结束或更新 | 机器 | 种子 / InfoHash | 安娜原种 / 磁链 / 云目录 | 开始情况 | 做种 | 反馈 η / 旧优先级 | 救前持续零可用片 | 云端补回片 | 外部已覆盖全部片 | 方式 | PikPak + 百度 / 总大小 GiB | 当日 PP + BD 累计 GB | 上传 GiB | 新增 100% | 结束原因 | 释放 {config.name('local')} / {config.name('remote')} GiB |",
             "|---|---|---|---|---|---:|---|---:|---:|---|---|---:|---:|---:|---|---|---:|",
         ]
         for r in reversed(rows):
@@ -1388,7 +1553,7 @@ class QuantifiedRelayDaemon:
                 (r["started_at"] + " → " if r.get("started_at") else "")
                 + r["timestamp"],
                 r["machines"],
-                r["name"] + " / " + r["btih"],
+                ('[BD] ' if bd.enabled(r) else '') + r["name"] + " / " + r["btih"],
                 origin_cell(r),
                 r["start_situation"],
                 r.get("start_seed_count", "-"),
@@ -1410,8 +1575,8 @@ class QuantifiedRelayDaemon:
                 else "—",
                 {True: "是", False: "否", None: "未知"}[r.get("external_coverage")],
                 r.get("download_mode", "-"),
-                f"{r['pikpak_pulled_gib']:.3f} / {r['torrent_size_gib']:.3f}",
-                f"{r['daily_pikpak_pulled_bytes'] / 1e9:.3f}"
+                f"{r['pikpak_pulled_gib']:.3f} + {r.get('baidu_pulled_bytes', 0) / GIB:.3f} / {r['torrent_size_gib']:.3f}",
+                f"{r['daily_pikpak_pulled_bytes'] / 1e9:.3f} + {r.get('daily_baidu_pulled_bytes', 0) / 1e9:.3f}"
                 if "daily_pikpak_pulled_bytes" in r
                 else "-",
                 f"{r['uploaded_by_ip_gib']:.3f}",
@@ -1478,6 +1643,8 @@ class QuantifiedRelayDaemon:
                 start_situation=a.get("start_situation", "-"),
                 start_seed_count=a.get("start_seed_count"),
                 pikpak_pulled_gib=a.get("pulled_bytes", 0) / GIB,
+                baidu_pulled_bytes=a.get('baidu_pulled_bytes', 0),
+                cloud_source=a.get('cloud_source', 'pikpak'),
                 uploaded_gib=sum(v.get("uploaded", 0) for v in records.values()) / GIB,
                 freed_gib=sum(rel.values()) / GIB,
                 freed_local_gib=rel.get("local", 0) / GIB,
@@ -1638,7 +1805,12 @@ class QuantifiedRelayDaemon:
 
     def finish(self, a):
         h = a["btih"]
+        if hasattr(self, "dispatcher") and hasattr(self.dispatcher, "broker"):
+            if not a.get("hot_orders"):
+                self.dispatcher.broker.release_torrent(h)
         graduate = a["ending"] == "毕业"
+        if bd.enabled(a) and (a.get('hot_orders') or (graduate and a.get('stable', 0) < 2)):
+            raise RuntimeError('BD: pending orders or insufficient continuous graduation evidence')
         if graduate and a.get("stable", 0) < 2 and a.get("graduated_ready", 0) < 2:
             raise RuntimeError("missing graduation evidence")
         check_folder(a)
@@ -1934,7 +2106,7 @@ class QuantifiedRelayDaemon:
     def collect_rolling(self, a, m, bank):
         h = a["btih"]
         state = a["flows"][m]
-        paid = uncertain = 0
+        pp_paid = bd_paid = pp_uncertain = bd_uncertain = 0
         completed = []
         for token, order in list(bank["entries"].items()):
             key = h, m, token
@@ -1953,16 +2125,37 @@ class QuantifiedRelayDaemon:
         if not completed:
             return
         now = time.time()
+        day = datetime.date.today().isoformat()
+        delivered = set(a.get("reintroduced_ids", ()))
         for token, order, result in completed:
             rolling.settle(a, m, order, result, now)
             stats = result["network"]
-            paid += stats["read_bytes"]
-            uncertain += stats["uncertain_bytes"]
+            is_bd = bd.enabled(order) or bd.enabled(a)
+            piece = order["job"]["piece"]
+            useful_n = 0
+            if (result["status"] == "verified" and result.get("accepted")
+                    and result.get("served") and piece not in delivered):
+                delivered.add(piece)
+                useful_n = int(order["job"]["length"])
+                field = "baidu_useful_bytes" if is_bd else "pikpak_useful_bytes"
+                a[field] = a.get(field, 0) + useful_n
+                daily = self.state.setdefault("daily_" + field, {})
+                daily[day] = daily.get(day, 0) + useful_n
+            if is_bd:
+                bd_paid += stats["read_bytes"]
+                bd_uncertain += stats["uncertain_bytes"]
+            else:
+                pp_paid += stats["read_bytes"]
+                pp_uncertain += stats["uncertain_bytes"]
             del bank["entries"][token]
             self.jobs.pop((h, m, token), None)
             i = order["job"]["piece"]
+            if hasattr(self, "dispatcher") and hasattr(self.dispatcher, "broker"):
+                self.dispatcher.broker.release(h, i, owner_key=token)
+                if is_bd:
+                    self.dispatcher.broker.release_books(h, order.get("book_files", {}), token)
             log(
-                f"ROLL {m} {h[:10]} piece={i} {result['status']} served={bool(result.get('served'))} read={stats['read_bytes']} attempts={stats.get('attempts', 0)} DAV={stats.get('dav_seconds', 0)}s"
+                f"{'BD-ROLL' if is_bd else 'ROLL'} {m} {h[:10]} piece={i} {result['status']} served={bool(result.get('served'))} read={stats['read_bytes']} useful={useful_n} attempts={stats.get('attempts', 0)} DAV={stats.get('dav_seconds', 0)}s"
             )
         rolling.reserve(bank)
         if not bank["entries"]:
@@ -1971,14 +2164,24 @@ class QuantifiedRelayDaemon:
             r["status"] in ("failed", "interrupted") for _, _, r in completed
         ):
             state["retry_after"] = now + 30
-        a["uncertain_bytes"] = a.get("uncertain_bytes", 0) + uncertain
-        self.state["uncertain_downlink_bytes"] = (
-            self.state.get("uncertain_downlink_bytes", 0) + uncertain
-        )
+        a["uncertain_bytes"] = a.get("uncertain_bytes", 0) + pp_uncertain + bd_uncertain
+        if pp_uncertain:
+            self.state["uncertain_downlink_bytes"] = (
+                self.state.get("uncertain_downlink_bytes", 0) + pp_uncertain
+            )
+        if bd_uncertain:
+            self.state["uncertain_baidu_bytes"] = (
+                self.state.get("uncertain_baidu_bytes", 0) + bd_uncertain
+            )
         # Mutations above and the daily counter are persisted in a single snapshot.
-        if paid:
-            self.account(a, paid)
-        else:
+        if pp_paid:
+            self.account(a, pp_paid)
+        if bd_paid:
+            if bd.enabled(a):
+                self.account(a, bd_paid)
+            else:
+                self.account(a, bd_paid, source=bd.SOURCE)
+        if not pp_paid and not bd_paid:
             self.save()
         root = delivery.folder(h, m)
         for token, order, result in completed:
@@ -2036,12 +2239,103 @@ class QuantifiedRelayDaemon:
             (root / (".verified-" + str(i))).unlink(missing_ok=True)
         (root / (".meter-" + order["batch_id"])).unlink(missing_ok=True)
 
+    def maybe_rotate_sentinel(
+        self, cli, a, m, targets, pa, states, pending, piece_size, host_room, seeds, top_prog
+    ):
+        sentinel = a.get("sentinel_idx")
+        if sentinel is None or not targets or m not in a.get("plans", {}):
+            return
+        h = a["btih"]
+        raw_files = cli.files(h)
+        fs = {f["index"]: f for f in raw_files}
+        sf = fs.get(sentinel)
+        if not sf or "piece_range" not in sf:
+            return
+        s_lo, s_hi = sf["piece_range"]
+        if not any(s_lo <= i <= s_hi for i in targets):
+            return
+        old_selected = {f["index"] for f in a["plans"][m]}
+        if {i for i, f in fs.items() if f["priority"]} != old_selected:
+            return
+        min_floor = max(seeds, min(pa)) if pa else seeds
+        allow_release = top_prog >= 0.95 and all(s_lo <= i <= s_hi for i in targets)
+        plan_change = b2.rotate_sentinel(
+            raw_files,
+            pa,
+            piece_size,
+            a["plans"],
+            m,
+            sentinel,
+            states,
+            targets,
+            pending,
+            min_floor=min_floor,
+            allow_release=allow_release,
+        )
+        if not plan_change:
+            return
+        new_sentinel, new_plan, new_bytes, delta_bytes = plan_change
+        if delta_bytes > host_room:
+            return
+        new_selected = {f["index"] for f in new_plan}
+        try:
+            if new_sentinel is not None:
+                cli.set_file_prio(h, [new_sentinel], 0)
+            cli.set_file_prio(h, [sentinel], 1)
+            confirmed = False
+            for _ in range(5):
+                cur = {f["index"] for f in cli.files(h) if f["priority"]}
+                if cur == new_selected:
+                    confirmed = True
+                    break
+                time.sleep(0.1)
+            if not confirmed:
+                cli.set_file_prio(h, [sentinel], 0)
+                if new_sentinel is not None:
+                    cli.set_file_prio(h, [new_sentinel], 1)
+                log(f"SENTINEL-ROTATE-ROLLBACK {m} {h[:10]} {sentinel}->{new_sentinel}")
+                return
+        except Exception as exc:
+            log(f"SENTINEL-ROTATE-ERR {m} {h[:10]} {type(exc).__name__}")
+            return
+        a["sentinel_idx"] = new_sentinel
+        a["plans"][m] = new_plan
+        if "b2_selected" in a:
+            a["b2_selected"][m] = new_bytes
+        self.save()
+        if new_sentinel is None:
+            log(f"SENTINEL-RELEASE {m} {h[:10]} file={sentinel} top={top_prog:.3%}")
+        else:
+            log(f"SENTINEL-ROTATE {m} {h[:10]} {sentinel}->{new_sentinel}")
+
     def flow_step(self, a, m, peers, t, now):
         h = a["btih"]
         cli = self.client(m)
         state = a.setdefault("flows", {}).setdefault(m, {})
-        rolling.uptake(state, peers, now)
-        self.dispatcher.authorize((h, m), (), now)
+        flagged = {
+            ip for ip, rec in a.get("volunteers", {}).items() if rec.get("cheater")
+        }
+        if not state.get("uptake_v2"):
+            state["uptake_v2"] = True
+            total_legit_up = sum(
+                int(rec.get("uploaded", 0))
+                for rec in a.get("volunteers", {}).values()
+                if not rec.get("cheater")
+            )
+            total_pulled = int(a.get("pulled_bytes", 0)) + int(
+                a.get("baidu_pulled_bytes", 0)
+            )
+            if (
+                state.get("debt", 0) >= flow.MIN_UNRETURNED
+                and not state.get("links")
+                and now - state.get("last_offer", 0) > flow.WINDOW
+                and total_legit_up >= total_pulled
+            ):
+                log(
+                    f"DEBT-RECONCILE {m} {h[:10]} cleared legacy expired-link debt={state['debt'] / MIB:.1f} MiB (legit_up={total_legit_up / MIB:.1f} MiB >= pulled={total_pulled / MIB:.1f} MiB)"
+                )
+                state["debt"] = 0
+        rolling.uptake(state, peers, now, cheaters=flagged)
         history = a.setdefault("evidence", {}).setdefault(m, [])
         state.update(action="sampling", needed=0, leaders=0, eta_seconds=None)
         if t["state"] not in (
@@ -2052,33 +2346,37 @@ class QuantifiedRelayDaemon:
             "stalledUP",
             "forcedUP",
         ):
+            self.dispatcher.authorize((h, m), (), now)
             history.clear()
             return
         pa = cli.piece_availability(h)
         if len(pa) != t["pieces_num"]:
+            self.dispatcher.authorize((h, m), (), now)
             history.clear()
             return
         result = flow.observe_swarm(history, now, peers.values(), t["num_seeds"], pa)
         if not result:
+            self.dispatcher.authorize((h, m), (), now)
             a.pop("coverage_sample", None)
             return
         a["coverage_sample"] = dict(time=now, coverage=result["coverage"])
         leaders, velocity, seconds = flow.ceiling(a["buyers"], result["live"], len(pa))
+        lead_eat = max(
+            (a.get("buyers", {}).get(ip, {}).get("eat_bps", 0) for ip in leaders),
+            default=0,
+        )
+        state["absorb_bps"] = max(
+            state.get("consume_bps", 0) / max(1, len(leaders)), lead_eat
+        )
         states = cli.get_json("/api/v2/torrents/pieceStates?hash=" + h)
         if len(states) != len(pa):
+            self.dispatcher.authorize((h, m), (), now)
             history.clear()
             return
-        raw_ordered = result.get("ordered") or sorted(result["common"])
-        targets = [i for i in raw_ordered if states[i] == 0]
-        if len(a.get("machines", ())) > 1 and m in a["machines"]:
-            targets = [
-                i for i in targets if i % len(a["machines"]) == a["machines"].index(m)
-            ]
         root = delivery.folder(h, m)
         # Keep downloaded, unserved ranges for re-delivery. Release stale
         # copies if qB already obtained the data. Never credit that race.
-        cached = []
-        wanted = set(targets)
+        cached_on_disk = set()
         for path in root.glob(".verified-*"):
             suffix = path.name[len(".verified-") :]
             if not suffix.isdecimal() or not 0 <= int(suffix) < len(states):
@@ -2086,15 +2384,43 @@ class QuantifiedRelayDaemon:
             i = int(suffix)
             if states[i] == 2 and not a.get("hot_orders"):
                 path.unlink(missing_ok=True)
-            elif i in wanted:
-                cached.append(i)
+            else:
+                cached_on_disk.add(i)
+        partial_since = state.setdefault("partial_since", {})
+        for k in list(partial_since):
+            idx = int(k) if k.isdecimal() else -1
+            if not 0 <= idx < len(states) or states[idx] != 1:
+                del partial_since[k]
+        raw_ordered = result.get("ordered") or sorted(result["common"])
+        stalled_partial = set()
+        for i in raw_ordered:
+            if states[i] == 1:
+                first = partial_since.setdefault(str(i), now)
+                if (
+                    pa[i] == 0
+                    or i in cached_on_disk
+                    or now - first >= flow.PARTIAL_STALL_SECONDS
+                ):
+                    stalled_partial.add(i)
+        targets = [i for i in raw_ordered if states[i] == 0] + [
+            i for i in raw_ordered if i in stalled_partial
+        ]
+        if not bd.enabled(a) and len(a.get("machines", ())) > 1 and m in a["machines"]:
+            targets = [
+                i for i in targets if i % len(a["machines"]) == a["machines"].index(m)
+            ]
+        cached = [i for i in targets if i in cached_on_disk]
         state["cooling"] = {
             k: end for k, end in state.get("cooling", {}).items() if end > now
         }
         targets = [i for i in targets if str(i) not in state["cooling"] or i in cached]
         n_targets = len(targets)
         piece_size = cli.piece_size(h)
-        count, action = flow.decision(state, leaders, seconds, now, piece_size)
+        total_debt = sum(v.get("debt", 0) for v in a["flows"].values())
+        debt_cap = flow.torrent_debt_limit(a["flows"].values())
+        count, action = flow.decision(
+            state, leaders, seconds, now, piece_size, debt=total_debt, limit=debt_cap
+        )
         banks = a["hot_orders"]
         pending = {
             o["job"]["piece"]
@@ -2140,15 +2466,17 @@ class QuantifiedRelayDaemon:
                 for other in getattr(self, "active", {}).values()
             )
             if near_finish_busy:
-                count = min(count, 3)
+                count = min(count, 16)
             elif not cache_only:
                 count = max(count, flow.MAX_REQUESTS + flow.PREFETCH)
-            allowed = [i for i in targets if i in pending][:count]
+            allowed = [i for i in targets if i in pending]
             self.dispatcher.authorize((h, m), allowed, now)
             targets = [i for i in targets if i not in pending]
             count = max(0, count - len(pending))
             if not count:
                 action = "in flight"
+        else:
+            self.dispatcher.authorize((h, m), (), now)
         state.update(
             velocity=velocity,
             eta_seconds=seconds,
@@ -2184,11 +2512,10 @@ class QuantifiedRelayDaemon:
             raise RuntimeError("unverified DAV folder")
         # Uniform hard ceilings only. Natural BT traffic never counts against the downlink.
         cap = 60 * GIB
-        debt = sum(v.get("debt", 0) for v in a["flows"].values())
         quota = min(
-            self.downlink_room(),
-            cap - a.get("pulled_bytes", 0) - a.get("uncertain_bytes", 0) - reserved,
-            flow.MAX_UNRETURNED - debt - reserved,
+            cap if bd.enabled(a) else self.downlink_room(),
+            cap - a.get("pulled_bytes", 0) - a.get('baidu_pulled_bytes', 0) - a.get("uncertain_bytes", 0) - reserved,
+            debt_cap - total_debt - reserved,
         )
         if cache_only:
             quota = count * piece_size
@@ -2196,39 +2523,133 @@ class QuantifiedRelayDaemon:
             state["action"] = "budget"
             return
         room = self.capacity("local")[1]
-        if m == "remote" and self.capacity(m)[1] <= 0:
+        host_room = room if m == "local" else self.capacity(m)[1]
+        if m == "remote" and host_room <= 0:
             return
-        jobs = delivery.plan(cli, a, m, targets, count, room, quota)
-        if not jobs:
+        if bd.enabled(a) and (self.capacity(m)[0] < 0 or self.capacity('local')[0] < 0):
+            return
+        self.maybe_rotate_sentinel(
+            cli, a, m, targets, pa, states, pending, piece_size, host_room, t["num_seeds"], top_prog
+        )
+        if not bd.enabled(a) and not cache_only:
+            try:
+                if bd.attach_books(a, cli.files(h), now):
+                    log(
+                        f"BD-DUAL {m} {h[:10]} attached {len(a['books'])} read-only books for parallel rescue"
+                    )
+            except Exception:
+                pass
+        plan_targets = targets
+        if (bd.has_baidu(a) and not bd.enabled(a) and not cache_only
+                and top_prog < 0.95 and a.get("book_indexes")):
+            plan_targets = broker.prefer_ready(targets, states, pa, cli.files(h), a.get("book_indexes", ()))
+        jobs = delivery.plan(cli, a, m, plan_targets, count, room, quota)
+        for j in jobs:
+            if j["piece"] in stalled_partial:
+                j["allow_partial"] = True
+        bd_jobs = []
+        pp_jobs = list(jobs)
+        piece_broker = getattr(self.dispatcher, "broker", None)
+
+        def lease(job, source):
+            if not isinstance(piece_broker, broker.ClaimStore):
+                return True
+            token = os.urandom(16).hex()
+            if not piece_broker.claim(h, job["piece"], source, owner_key=token):
+                return False
+            job["lease_id"] = token
+            return True
+
+        if bd.has_baidu(a) and not cache_only:
+            bd_cap = min(
+                cap - a.get("pulled_bytes", 0) - a.get("baidu_pulled_bytes", 0) - a.get("uncertain_bytes", 0) - reserved,
+                debt_cap - total_debt - reserved,
+            )
+            bd_jobs, pp_jobs = broker.split_dual_cloud(
+                jobs,
+                a.get("books", {}),
+                exclusive_baidu=bd.enabled(a),
+                top_prog=top_prog,
+                bd_quota=max(0, bd_cap),
+                pp_quota=max(0, quota),
+                shared_quota=max(0, bd_cap),
+                bd_cache_max=bd.CACHE_MAX,
+                task=a,
+                states=states,
+                pending=pending,
+                lease_owner=lease,
+                cached_bytes=(self.dispatcher.reader.cached_bytes(h, a.get("book_dirs", {}))
+                              if isinstance(getattr(self.dispatcher, "reader", None), bd.Reader) else {}),
+            )
+        else:
+            pp_jobs = [j for j in pp_jobs if cache_only or lease(j, "pikpak")]
+        all_jobs = bd_jobs + pp_jobs
+        if not all_jobs:
             state.update(
                 action="no selected gap or budget",
                 logged="no selected gap or budget",
             )
             return
-        meta_cache = PIKPAK_DIR / "probe_metadata" / (h + ".torrent")
-        raw = (
-            meta_cache.read_bytes()
-            if meta_cache.is_file()
-            else cli.get_bytes("/api/v2/torrents/export?hash=" + h)
-        )
-        auth = None if cache_only else dav_auth()
-        port = cli.get_json("/api/v2/app/preferences")["listen_port"]
+        def release_unsubmitted():
+            if isinstance(piece_broker, broker.ClaimStore):
+                for j in all_jobs:
+                    if "lease_id" in j:
+                        piece_broker.release(h, j["piece"], owner_key=j["lease_id"])
+
+        try:
+            meta_cache = PIKPAK_DIR / "probe_metadata" / (h + ".torrent")
+            raw = (
+                meta_cache.read_bytes()
+                if meta_cache.is_file()
+                else cli.get_bytes("/api/v2/torrents/export?hash=" + h)
+            )
+            auth = None if cache_only or not pp_jobs else dav_auth()
+            port = cli.get_json("/api/v2/app/preferences")["listen_port"]
+        except Exception:
+            release_unsubmitted()
+            raise
         if time.time() - now > max(20, 3 * flow.INTERVAL):
+            release_unsubmitted()
             return
         bank = banks.setdefault(m, {})
-        orders = rolling.enqueue(bank, jobs, leaders, cache_only)
+        bd_orders = rolling.enqueue(bank, bd_jobs, leaders, cache_only) if bd_jobs else []
+        for order in bd_orders:
+            order["cloud_source"] = bd.SOURCE
+        pp_orders = rolling.enqueue(bank, pp_jobs, leaders, cache_only) if pp_jobs else []
         self.save()
-        self.dispatcher.authorize((h, m), allowed + [j["piece"] for j in jobs], now)
+        self.dispatcher.authorize((h, m), allowed + [j["piece"] for j in all_jobs], now)
         log(
-            f"{'CACHE' if cache_only else 'QUEUE'}-HOT {m} {h[:10]} pieces={[j['piece'] for j in jobs]} reserved={bank['limit'] / MIB:.2f} MiB debt={debt / MIB:.2f} MiB"
+            f"{'CACHE' if cache_only else 'QUEUE'}-HOT {m} {h[:10]} pieces={[j['piece'] for j in all_jobs]}"
+            + (f" bd={[j['piece'] for j in bd_jobs]}" if bd_jobs else "")
+            + f" reserved={bank['limit'] / MIB:.2f} MiB debt={total_debt / MIB:.2f}/{debt_cap / MIB:.0f} MiB"
         )
-        for order in orders:
+        prio = 0 if top_prog >= 0.90 else 1
+        for order in bd_orders:
             self.jobs[h, m, order["batch_id"]] = self.dispatcher.submit(
-                cli, h, order, auth, a["remote_dir"], raw, port
+                cli,
+                h,
+                order,
+                None,
+                order["job"].get("source_dir", a.get("bd_remote_dir") or a["remote_dir"]),
+                raw,
+                port,
+            )
+        for order in pp_orders:
+            self.jobs[h, m, order["batch_id"]] = self.dispatcher.submit(
+                cli, h, order, auth, a["remote_dir"], raw, port, priority=prio
             )
 
     def step_active(self, a):
         h = a["btih"]
+        if bd.enabled(a):
+            bd.validate(a)
+            if h in self.protected or a['download_mode'] not in (b2.MODE, flow.MODE):
+                raise RuntimeError('refusing protected or legacy BD task')
+        if bd.has_baidu(a) and not bd.enabled(a):
+            try:
+                bd.validate_dual(a)
+            except (OSError, PermissionError, ValueError):
+                bd.clear_books(a)
         if "plans" not in a:
             self.migrate(a)
         if a.get("preparing"):
@@ -2271,7 +2692,15 @@ class QuantifiedRelayDaemon:
                     self.client(m).force_start(h)
             now = time.time()
             a["flow_sample"] = now
+            if bd.enabled(a) and now - a.get('bd_observed', 0) > flow.MAX_GAP:
+                for rec in a.get('volunteers', {}).values():
+                    rec.pop('online_since', None)
             policy.observe(a, samples, now)
+            if bd.enabled(a):
+                a['bd_observed'] = now
+                # Do not substitute disconnected, near-complete peers for live graduates.
+                a['graduated_ready'] = a['stable']
+                a['graduated_count'] = a['online']
             if not a.get("supply_u_only"):
                 for b in a.get("buyers", {}).values():
                     b.pop("slow_since", None)
@@ -2283,6 +2712,10 @@ class QuantifiedRelayDaemon:
             flow.buyers(a, samples, torrents, now)
             record_high_peers(a, samples)
             samples = self.filter_flagged_peers(a, samples, now)
+            if bd.enabled(a):
+                flagged = {ip for ip, rec in a.get('volunteers', {}).items() if rec.get('cheater')}
+                samples = {m: {k: p for k, p in peers.items() if policy.peer_ip(p) not in flagged}
+                           for m, peers in samples.items()}
             decision = flow.verdict(a, now)
             if not decision:
                 decision = self.ai_pause_step(a, samples, torrents, now)
@@ -2385,8 +2818,10 @@ class QuantifiedRelayDaemon:
             fs = {f["index"]: f for f in cli.files(h)}
             wanted = {f["index"] for f in items}
             if (
-                a["sentinel_idx"] in wanted
-                or a["sentinel_idx"] not in fs
+                (
+                    a["sentinel_idx"] is not None
+                    and (a["sentinel_idx"] in wanted or a["sentinel_idx"] not in fs)
+                )
                 or any(
                     fs[f["index"]]["name"] != f["name"]
                     or fs[f["index"]]["size"] != f["size"]
@@ -2824,6 +3259,76 @@ class QuantifiedRelayDaemon:
         elif self.schedule(a, m, state):
             self.launch(a, m, state)
 
+    def _sync_supply(self, tasks, excluded, room, refresh=None):
+        cfg = bd.settings()
+        if not cfg.get("auto_sync"):
+            return self.supply.ensure_dirs(excluded), 0
+        if refresh and refresh not in excluded and bd.permitted(refresh, {}, cfg):
+            bd.refresh_openlist_dir(bd.root_dir(cfg), cfg)
+            bd.refresh_openlist_dir(bd.remote_dir_for(refresh, cfg), cfg)
+        created, found = self.supply.sync(tasks, excluded=excluded)
+        if room > 0 and cfg.get("auto_capture"):
+            reader = bd.Reader()
+            changed = False
+            for h in cfg.get("torrent_files", {}):
+                if h in excluded or h in self.supply.index["books"]:
+                    continue
+                try:
+                    result = capture.bootstrap(h, room, reader)
+                    changed |= result == "verified"
+                    log(f"BD-IMPORT {h[:10]} {result}")
+                except Exception as exc:
+                    log(f"BD-IMPORT {h[:10]} unavailable: {type(exc).__name__}")
+                    if getattr(exc, "code", 0) in (401, 403, 429):
+                        break
+            if changed:
+                _, found = self.supply.sync(tasks, excluded=excluded)
+        return created, found
+
+    def supply_step(self, now):
+        # All slow listings happen off the scheduler thread. Only this thread touches a.
+        try:
+            cfg = bd.settings()
+            if self.supply_future is not None:
+                if not self.supply_future.done():
+                    return
+                future, self.supply_future = self.supply_future, None
+                created, found = future.result()
+                if cfg.get("auto_sync"):
+                    for h, files in self.supply_tasks.items():
+                        if h in self.active and h not in self.protected:
+                            self.supply.apply(self.active[h], files)
+                log(f"BD-SUPPLY created_dirs={created} found_books={found}")
+            refresh = None
+            if cfg.get("auto_sync") and now >= getattr(self, "refresh_after", 0):
+                refresh = self.supply.consume_refresh()
+                if refresh:
+                    self.supply_after = 0
+            if now < self.supply_after or not (cfg.get("auto_sync") or cfg.get("auto_mkdir")):
+                return
+            self.refresh_after = now + 15
+            self.supply_after = now + cfg.get("auto_sync_seconds", 120)
+            excluded = set(self.protected)
+            tasks = {}
+            for h, a in self.active.items():
+                if h in excluded or not bd.permitted(h, a, cfg):
+                    excluded.add(h)
+                elif cfg.get("auto_sync"):
+                    try:
+                        tasks[h] = self.client(a["machines"][0]).files(h)
+                    except Exception:
+                        continue
+            room = 0
+            if cfg.get("auto_capture") and now >= self.capture_after:
+                self.capture_after = now + 1800
+                if self.downlink_room() >= capture.IMPORT_CAP:
+                    room = capture.IMPORT_CAP
+            self.supply_tasks = tasks
+            self.supply_future = self.pool.submit(self._sync_supply, tasks, excluded, room, refresh)
+        except Exception as exc:
+            self.refresh_after = self.supply_after = now + 900
+            log(f"BD-SUPPLY unavailable: {type(exc).__name__}")
+
     def tick(self):
         def _active_priority(kv):
             _, a = kv
@@ -2844,6 +3349,7 @@ class QuantifiedRelayDaemon:
             return (tier, -top_prog)
 
         ordered = sorted(list(self.active.items()), key=_active_priority)
+        self.supply_step(time.time())
         for h, a in ordered:
             try:
                 self.step_active(a)

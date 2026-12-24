@@ -51,3 +51,18 @@ venv/
 .vscode/
 .idea/
 .DS_Store
+
+# Private relay automation, queues and inventories (also outside runtime/)
+*state*.json
+*cooldown*.json
+*creds*.json
+bonus_slots.json
+baidu_supply_index.json
+baidu_import.json
+bd_claims.json
+baidu_rapid.json
+openlist_webdav.json
+.bd-refresh
+.incomplete/
+rescue_ledger.md
+!examples/openlist_webdav.example.json

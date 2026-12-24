@@ -284,7 +284,17 @@ def shared_remaining(daily, active, prior=0, uncertain=0):
         raise ValueError("invalid downlink usage")
     remaining = ACCOUNT_CAP - prior - uncertain - sum(daily.values())
     for a in active.values():
-        remaining -= sum(o["limit"] for o in a.get("hot_orders", {}).values())
+        if a.get('cloud_source') == 'baidu_webdav':
+            continue  # includes crash-recovery and in-flight whole-book reservations
+        for bank in a.get("hot_orders", {}).values():
+            if "entries" in bank:
+                remaining -= sum(
+                    o["limit"]
+                    for o in bank["entries"].values()
+                    if o.get("cloud_source") != "baidu_webdav"
+                )
+            elif bank.get("cloud_source") != "baidu_webdav":
+                remaining -= bank["limit"]
         for b in a.get("batches", {}).values():
             if b.get("phase") in RESERVED:
                 remaining -= max(0, b.get("limit", policy.planned(b.get("items", []))) - b.get("credited", 0))
@@ -321,7 +331,9 @@ def bt_plan(files, availability, piece_size, budgets, previous=None, sentinel=No
             continue
         choices.append(i)
     if choices:
-        sentinel = min(choices, key=lambda i: (i != sentinel, rows[i]["size"]))
+        sentinel = min(
+            choices, key=lambda i: (i != sentinel, -rows[i]["min_avail"], rows[i]["size"])
+        )
     elif sentinel is None:
         return None, {}
     if sentinel in owned or sentinel not in rows:
@@ -352,3 +364,72 @@ def bt_plan(files, availability, piece_size, budgets, previous=None, sentinel=No
         covered[m].update(pieces)
         remaining[m] -= costs[m]
     return sentinel, {m: items for m, items in plans.items() if items}
+
+
+def rotate_sentinel(
+    files,
+    availability,
+    piece_size,
+    plans,
+    m,
+    sentinel,
+    have,
+    wanted_pieces,
+    pending=(),
+    min_floor=0,
+    allow_release=False,
+):
+    """Rotate sentinel on machine m when the current sentinel blocks needed pieces.
+
+    Returns (new_sentinel, new_plan, new_selected_bytes, delta_bytes) or None.
+    """
+    if sentinel is None or m not in plans:
+        return None
+    rows = {f["index"]: file_row(f, availability) for f in files if f["size"] > 0}
+    if sentinel not in rows:
+        return None
+    s_lo, s_hi = rows[sentinel]["piece_range"]
+    wanted = set(wanted_pieces)
+    blocked = {i for i in wanted if s_lo <= i <= s_hi}
+    if not blocked:
+        return None
+    old_plan = list(plans[m])
+    old_ids = {f["index"] for f in old_plan}
+    if sentinel in old_ids:
+        return None
+    other_owned = {
+        f["index"] for om, items in plans.items() if om != m for f in items
+    }
+    if sentinel in other_owned:
+        return None
+    old_bytes = selection_bytes(old_plan, piece_size)
+    avoid = wanted | set(pending)
+    candidates = []
+    for item in old_plan:
+        idx = item["index"]
+        row = rows.get(idx)
+        if not row or idx in other_owned:
+            continue
+        lo, hi = row["piece_range"]
+        if hi - lo < 2:
+            continue
+        if have and not any(
+            0 <= j < len(have) and have[j] == 0 for j in range(lo + 1, hi)
+        ):
+            continue
+        if row["min_avail"] <= min_floor:
+            continue
+        if any(j in avoid for j in range(lo, hi + 1)):
+            continue
+        candidates.append(row)
+    if candidates:
+        chosen = min(candidates, key=lambda r: (-r["min_avail"], r["size"], r["index"]))
+        new_plan = [item for item in old_plan if item["index"] != chosen["index"]]
+        new_plan.append(rows[sentinel])
+        new_bytes = selection_bytes(new_plan, piece_size)
+        return chosen["index"], new_plan, new_bytes, max(0, new_bytes - old_bytes)
+    if allow_release and blocked == wanted:
+        new_plan = old_plan + [rows[sentinel]]
+        new_bytes = selection_bytes(new_plan, piece_size)
+        return None, new_plan, new_bytes, max(0, new_bytes - old_bytes)
+    return None

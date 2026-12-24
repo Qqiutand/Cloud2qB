@@ -17,7 +17,7 @@
     "password": "",
     "bind_ip": "198.51.100.1",
     "peer_ip": "198.51.100.2",
-    "ssh_host": "",
+    "ssh_host": "relay-remote",
     "data_dir": "/srv/cloud2qb/data"
   },
   "webdav": {
@@ -31,5 +31,6 @@
     "model": "deepseek-flash",
     "api_key": ""
   },
-  "delete_remote_on_graduation": false
+  "delete_remote_on_graduation": false,
+  "triage_url": ""
 }

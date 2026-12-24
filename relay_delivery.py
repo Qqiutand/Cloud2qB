@@ -45,6 +45,10 @@ def plan(cli, a, m, targets, count, room, quota):
         job = b2.piece_job(ti, files, i, a["sentinel_idx"])
         if not job or not b2.indexes([job]) <= selected:
             continue
+        if a.get('cloud_source') == 'baidu_webdav' and not all(
+            part['index'] in a['book_indexes'] for part in job['parts']
+        ):
+            continue
         cost = total + job["length"]
         if cost > quota or 2 * cost + (len(jobs) + 1) * policy.MIB > room:
             continue
@@ -234,8 +238,8 @@ def uptake(state, peers, now):
             or not policy.legitimate(peers[k])
         ):
             continue
-        before[k] = base
+        before.setdefault(k, base)
         records[k] = {"uploaded": peers[k].get("uploaded", 0)}
     flow.feedback(state, records, now)
-    if now - state["feedback_ts"] > flow.WINDOW:
+    if now - state["feedback_ts"] > flow.WINDOW and state.get("debt", 0) == 0:
         state.pop("raw_baseline", None)

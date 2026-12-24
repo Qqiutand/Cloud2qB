@@ -322,7 +322,7 @@ class BtFirst(TestCase):
             for h, n in [("warm", 4), ("metadata", 0), ("other-job", 2)]
         }
         self.assertEqual(p.capacity("local", ts, {}, probes), (1, 244 * p.GIB))
-        self.assertEqual(p.capacity("remote", {}, {}, probes, 100 * p.GIB), (3, 50 * p.GIB))
+        self.assertEqual(p.capacity("remote", {}, {}, probes, 100 * p.GIB), (5, 50 * p.GIB))
 
     def test_no_dav_cap_on_qb_selection(self):
         fs = [dict(index=i, name=f"root/{i}", size=3 * p.GIB, piece_range=[3 * i, 3 * i + 2]) for i in range(12)]
@@ -335,3 +335,42 @@ class BtFirst(TestCase):
         _, split = b2.bt_plan(fs, [1] * 36, p.GIB, {"remote": 40 * p.GIB, "local": 40 * p.GIB})
         self.assertEqual(len({f["index"] for items in split.values() for f in items}), 11)
         self.assertEqual(sum(len(items) for items in split.values()), 11)
+
+    def test_bt_plan_prefers_high_availability_sentinel(self):
+        fs = [dict(index=i, name=f"root/{i}", size=3 * p.GIB, piece_range=[3 * i, 3 * i + 2]) for i in range(4)]
+        # File 0 has low avail=1 (only seed), file 2 has high avail=5 (all waiters hold it).
+        pa = [1, 1, 1, 2, 2, 2, 5, 5, 5, 3, 3, 3]
+        sentinel, plans = b2.bt_plan(fs, pa, p.GIB, {"remote": 40 * p.GIB})
+        self.assertEqual(sentinel, 2)
+        self.assertNotIn(2, {f["index"] for f in plans["remote"]})
+
+    def test_rotate_sentinel_unblocks_target_and_falls_back_to_release(self):
+        fs = [dict(index=i, name=f"root/{i}", size=3 * p.GIB, piece_range=[3 * i, 3 * i + 2]) for i in range(4)]
+        # Sentinel is file 0 (pieces 0..2, avail=1); file 2 (pieces 6..8, avail=5) has interior piece 7 not downloaded.
+        pa = [1, 1, 1, 1, 1, 1, 5, 5, 5, 4, 4, 4]
+        plans = {"remote": [b2.file_row(f, pa) for f in fs if f["index"] != 0]}
+        have = [0] * 12
+        rotated = b2.rotate_sentinel(fs, pa, p.GIB, plans, "remote", 0, have, wanted_pieces={1}, min_floor=1)
+        self.assertIsNotNone(rotated)
+        new_sentinel, new_plan, new_bytes, delta = rotated
+        self.assertEqual(new_sentinel, 2)
+        self.assertIn(0, {f["index"] for f in new_plan})
+        self.assertNotIn(2, {f["index"] for f in new_plan})
+        self.assertEqual(new_bytes, 9 * p.GIB)
+        self.assertEqual(delta, 0)
+        # If no uncompleted replacement exists (all other interior pieces already state==2):
+        have_done = [0, 0, 0] + [2] * 9
+        self.assertIsNone(
+            b2.rotate_sentinel(fs, pa, p.GIB, plans, "remote", 0, have_done, wanted_pieces={1}, min_floor=1, allow_release=False)
+        )
+        # Only release sentinel during final graduation sprint when all remaining targets are inside sentinel.
+        self.assertIsNone(
+            b2.rotate_sentinel(fs, pa, p.GIB, plans, "remote", 0, have_done, wanted_pieces={1, 4}, min_floor=1, allow_release=True)
+        )
+        released = b2.rotate_sentinel(
+            fs, pa, p.GIB, plans, "remote", 0, have_done, wanted_pieces={1}, min_floor=1, allow_release=True
+        )
+        self.assertIsNotNone(released)
+        self.assertIsNone(released[0])
+        self.assertIn(0, {f["index"] for f in released[1]})
+        self.assertEqual(released[3], 3 * p.GIB)

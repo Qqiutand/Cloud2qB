@@ -31,8 +31,10 @@ class Limits(unittest.TestCase):
         }
         active = {"managed": dict(machines=["local"], plans={"local": files(30)})}
         self.assertEqual(p.capacity("local", ts, active, {"probe"}), (0, 0))
-        self.assertEqual(p.capacity("remote", {}, active, {}, 51 * p.GIB), (3, p.GIB))
-        self.assertEqual(p.capacity("remote", {}, active, {}, 49 * p.GIB), (3, 0))
+        self.assertEqual(p.capacity("remote", {}, active, {}, 51 * p.GIB), (5, p.GIB))
+        self.assertEqual(p.capacity("remote", {}, active, {}, 49 * p.GIB), (5, 0))
+        self.assertEqual(p.max_downloads("local"), 3)
+        self.assertEqual(p.max_downloads("remote"), 5)
 
     def test_sentinel_rare_and_split(self):
         fs = files(100)
@@ -60,8 +62,8 @@ class Limits(unittest.TestCase):
                 peer("2001:db8::3", 0.97),
                 peer("2409::1", 0.95),
                 peer("2409::1", 0.95),
-                peer("1.1.1.1", 0),
-                peer("1.2.3.4", 0.85, client="pcdn"),
+                peer("203.0.113.1", 0),
+                peer("203.0.113.2", 0.85, client="pcdn"),
             ]
         )
         self.assertEqual((swarm["real"], swarm["cn6"], swarm["cn"], swarm["priority"]), (2, 1, 1, True))
@@ -71,7 +73,7 @@ class Observation(unittest.TestCase):
     def setUp(self):
         self.a = dict(fast=True, torrent_size_bytes=20 * p.GIB, window=15)
         self.initial = {
-            "local": {"a": peer("2409::1", 0.95), "b": peer("2.2.2.2", 0.95), "c": peer("1.1.1.1", 1)}
+            "local": {"a": peer("2409::1", 0.95), "b": peer("203.0.113.3", 0.95), "c": peer("203.0.113.1", 1)}
         }
         p.initialize(self.a, self.initial, 0)
 
@@ -81,13 +83,13 @@ class Observation(unittest.TestCase):
         live = {
             "local": {
                 "d": peer("2409::1", 1, 30 * p.MIB),
-                "b": peer("2.2.2.2", 1, 102 * p.MIB),
-                "c": peer("1.1.1.1", 1, 200 * p.MIB),
+                "b": peer("203.0.113.3", 1, 102 * p.MIB),
+                "c": peer("203.0.113.1", 1, 200 * p.MIB),
             }
         }
         p.observe(a, live, 20)
         self.assertEqual(a["online"], 2)
-        self.assertNotIn("1.1.1.1", a["volunteers"])
+        self.assertNotIn("203.0.113.1", a["volunteers"])
         for t in range(30, 311, 10):
             p.observe(a, live, t)
         p.observe(a, {}, 320)
@@ -358,13 +360,13 @@ class Safety(unittest.TestCase):
 class Leaders(unittest.TestCase):
     def test_screenshot_priority(self):
         peers = [
-            peer("95.1.2.3", 0.432),
+            peer("203.0.113.5", 0.432),
             peer("2409::1", 0.988),
             peer("2409::1", 0.988),
-            peer("1.1.1.1", 1),
-            peer("120.2.3.4", 0.988),
-            peer("2.2.2.2", 0.994, client="PCDN"),
-            peer("3.3.3.3", 0),
+            peer("203.0.113.1", 1),
+            peer("203.0.113.6", 0.988),
+            peer("203.0.113.3", 0.994, client="PCDN"),
+            peer("203.0.113.4", 0),
         ]
         top = p.leaders(peers)
         self.assertEqual([q["progress"] for q in top], [0.988, 0.988, 0.432])

@@ -1,0 +1,15 @@
+{
+  "enabled": false,
+  "username": "",
+  "password": "",
+  "root": "/Baidu/deadseed_rescue/",
+  "allowed_hashes": [],
+  "folders": {},
+  "source_dirs": [],
+  "torrent_files": {},
+  "auto_mkdir": false,
+  "auto_sync": false,
+  "auto_sync_seconds": 300,
+  "auto_capture": false,
+  "auto_rapid_active": false
+}

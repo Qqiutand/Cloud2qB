@@ -224,6 +224,7 @@ _CDN_LOCK = threading.Lock()
 _CDN_CACHE: dict[str, tuple[str, float]] = {}
 _CDN_FLIGHT: dict[str, threading.Lock] = {}
 _CDN_FILE_SEMS: dict[str, threading.Semaphore] = {}
+_CDN_FILE_LIMIT = 4
 _CDN_TTL = 480.0
 _DAV_302_SEM = threading.Semaphore(2)
 _DAV_PACE_LOCK = threading.Lock()
@@ -272,6 +273,11 @@ def resolve_cdn_url(dav_url: str, auth: str, timeout: float = 20.0) -> str | Non
                     if exc.code in (301, 302, 303, 307, 308):
                         location = (exc.headers or {}).get("Location")
                     else:
+                        if exc.code == 429:
+                            ra = (exc.headers or {}).get("Retry-After", "")
+                            pause = min(float(ra), 30.0) if ra.isdigit() else 5.0
+                            with _DAV_PACE_LOCK:
+                                _DAV_NEXT_TS = max(_DAV_NEXT_TS, time.monotonic() + pause)
                         raise
                 finally:
                     exc.close()
@@ -716,9 +722,9 @@ def download_dav(opener, base_url, auth, folder, parts, dest, stats, meter,
                         )
                         if cdn_url:
                             with _CDN_LOCK:
-                                file_sem = _CDN_FILE_SEMS.setdefault(url, threading.Semaphore(2))
+                                file_sem = _CDN_FILE_SEMS.setdefault(url, threading.Semaphore(_CDN_FILE_LIMIT))
                             @contextlib.contextmanager
-                            def _guarded_cdn():
+                            def _guarded_cdn(file_sem=file_sem, cdn_url=cdn_url, range_hdrs=range_hdrs):
                                 with file_sem:
                                     with open_cdn_keepalive(
                                         stats, cdn_url, range_hdrs, timeout=25 if digest else 60
