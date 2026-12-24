@@ -1,6 +1,7 @@
 {
   "workspace": "runtime",
   "protected_hashes": [],
+  "ban_cheating_peers": false,
   "local": {
     "name": "local",
     "url": "http://127.0.0.1:8080",

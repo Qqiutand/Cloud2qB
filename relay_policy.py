@@ -355,6 +355,23 @@ def initialize(a, samples, now):
     observe(a, samples, now, baseline=True)
 
 
+def progress_violation(rec, progress, size):
+    """Compare the best simultaneous report for an IP with its historical high."""
+    # Ignore bytes from before this policy was installed (including legacy state).
+    sent = rec["uploaded"] - rec.setdefault("cheat_base_up", rec["uploaded"])
+    if not 0 < progress < 0.995 or sent < 64 * MIB:
+        return None
+    peak = rec["max_prog"]
+    # Don't turn an exact 2.5 percentage point drop into a violation via float noise.
+    if round(peak - progress, 9) > 0.025:
+        return f"rewind({peak:.1%}->{progress:.1%},sent={sent // MIB}MiB)"
+    if size > 0 and sent >= 256 * MIB:
+        gain = max(0, round((max(progress, peak) - rec["first_prog"]) * size))
+        if gain + 32 * MIB < 0.25 * sent:
+            return f"ratio-cheat(prog={rec['first_prog']:.1%}->{progress:.1%},sent={sent // MIB}MiB)"
+    return None
+
+
 def observe(a, samples, now, baseline=False):
     """Count deltas per connection, attribute per IP, and require *continuous* live sightings."""
     records = a.setdefault("volunteers", {})
@@ -399,11 +416,19 @@ def observe(a, samples, now, baseline=False):
             if not baseline:
                 rec["uploaded"] += count - previous if count >= previous else count
             raw.setdefault(ip, {})[key] = count
-    a["live_real"] = sum(0.01 <= x < 1 and first.get(ip, 1) <= 0.999 for ip, x in current.items())
-    live_cn = sum(
-        0.01 <= x < 1 and first.get(ip, 1) <= 0.999 and records.get(ip, {}).get("domestic", False)
-        for ip, x in current.items()
-    )
+    # Evaluate once per IP after combining all connections on both receivers.
+    live = set()
+    for ip, progress in current.items():
+        rec = records.get(ip)
+        if not rec or rec.get("cheater") or not progress:
+            continue
+        reason = progress_violation(rec, progress, a["torrent_size_bytes"])
+        if reason:
+            rec["cheater"] = reason
+        elif 0.01 <= progress < 1 and first.get(ip, 1) <= 0.999:
+            live.add(ip)
+    a["live_real"] = len(live)
+    live_cn = sum(records[ip]["domestic"] for ip in live)
     a["live_cn"] = live_cn
     if a["live_real"]:
         a["empty_since"] = None
@@ -421,9 +446,15 @@ def observe(a, samples, now, baseline=False):
         if "uploaded" not in rec:
             rec["uploaded"] = rec.get("acc_up", 0) + sum(rec.get("last_raw_up_by_m", {}).values())
             rec.pop("graduated_ts", None)
-        total_vol_up += rec["uploaded"]
         if rec.get("domestic") and (":" not in ip or ip.startswith(CN_V6)):
             domestic_up += rec["uploaded"]
+        # Preserve the physical byte ledger, but don't let flagged uploads reset
+        # the stall timer or re-earn graduation, even after a reconnect at 100%.
+        if rec.get("cheater"):
+            rec.pop("online_since", None)
+            rec.pop("graduated_ts", None)
+            continue
+        total_vol_up += rec["uploaded"]
         if progress > rec["max_prog"]:
             if progress >= 0.01 and rec["max_prog"] > 0:
                 a["last_progress_ts"] = now
@@ -462,7 +493,7 @@ def observe(a, samples, now, baseline=False):
     if not baseline and total_vol_up - a.get("last_up_milestone", total_vol_up) >= 4 * MIB:
         a["last_up_milestone"] = total_vol_up
         a["last_progress_ts"] = now
-    elif "last_up_milestone" not in a:
+    elif "last_up_milestone" not in a or total_vol_up < a["last_up_milestone"]:
         a["last_up_milestone"] = total_vol_up
     a.update(
         domestic_bytes=domestic_up,

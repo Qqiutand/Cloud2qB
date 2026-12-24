@@ -1621,6 +1621,7 @@ class QuantifiedRelayDaemon:
                         a.get("volunteers", {}).items(),
                         key=lambda kv: (-int(kv[1].get("uploaded", 0)), -float(kv[1].get("max_prog", 0))),
                     )[:12]
+                    if not v.get("cheater")
                 ]
                 ai_jobs[("pause", h)] = self.pool.submit(
                     ai_review.review_pause,
@@ -1740,6 +1741,45 @@ class QuantifiedRelayDaemon:
             }
             for m in a["machines"]
         }
+
+    def filter_flagged_peers(self, a, samples, now):
+        """Exclude suspicious traffic from demand and uptake, even if qB bans fail."""
+        records = a["volunteers"]
+        clean = {}
+        for machine, peers in samples.items():
+            clean[machine] = {}
+            flagged = {}
+            for endpoint, peer in peers.items():
+                ip = policy.peer_ip(peer)
+                rec = records.get(ip, {})
+                if not rec.get("cheater"):
+                    clean[machine][endpoint] = peer
+                    continue
+                if "flagged_ts" not in rec:
+                    rec["flagged_ts"] = now
+                    log(f"PBH-FILTER {a['btih'][:10]} {mask_ip(ip)} reason={rec['cheater']}")
+                if config.BAN_CHEATING_PEERS and "|" not in endpoint:
+                    flagged.setdefault(ip, []).append(endpoint)
+
+            # banPeers applies to the whole qB instance. Track each receiver
+            # independently so a failure or a later arrival isn't lost.
+            for ip, endpoints in flagged.items():
+                rec = records[ip]
+                if machine in rec.get("banned_on", {}) or now < rec.get("ban_retry", {}).get(machine, 0):
+                    continue
+                tag = f"{a['btih'][:10]} {config.name(machine)} {mask_ip(ip)}"
+                try:
+                    self.client(machine).post_form(
+                        "/api/v2/transfer/banPeers", {"peers": "|".join(endpoints)}
+                    )
+                except Exception as exc:
+                    rec.setdefault("ban_retry", {})[machine] = now + 60
+                    log(f"PBH-BAN-FAILED {tag} {type(exc).__name__}")
+                else:
+                    rec.setdefault("banned_on", {})[machine] = now
+                    rec.get("ban_retry", {}).pop(machine, None)
+                    log(f"PBH-BAN {tag} reason={rec['cheater']}")
+        return clean
 
     def scan(self, a, m, peers, now):
         h = a["btih"]
@@ -2242,6 +2282,7 @@ class QuantifiedRelayDaemon:
                 a["auto_loop_v4"] = True
             flow.buyers(a, samples, torrents, now)
             record_high_peers(a, samples)
+            samples = self.filter_flagged_peers(a, samples, now)
             decision = flow.verdict(a, now)
             if not decision:
                 decision = self.ai_pause_step(a, samples, torrents, now)

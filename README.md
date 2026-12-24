@@ -47,7 +47,7 @@ python3 -m pip install -r requirements.txt
 python3 -m unittest discover -s . -p "test_*.py"
 ```
 
-若 PyPI 没有对应平台的 libtorrent wheel，请通过发行版或源码安装 **2.1 系列 Python 绑定**，并使用与绑定匹配的 Python。若系统包未提供 pip 元数据，可单独安装 Pillow。用 `python3 -c 'import libtorrent as lt; print(lt.__version__); assert hasattr(lt.torrent_info, "layout")'` 检查。测试共 85 个，使用合成元数据、模拟接口、临时目录和回环 BT 传输，不需要真实账号。
+若 PyPI 没有对应平台的 libtorrent wheel，请通过发行版或源码安装 **2.1 系列 Python 绑定**，并使用与绑定匹配的 Python。若系统包未提供 pip 元数据，可单独安装 Pillow。用 `python3 -c 'import libtorrent as lt; print(lt.__version__); assert hasattr(lt.torrent_info, "layout")'` 检查。测试共 90 个，使用合成元数据、模拟接口、临时目录和回环 BT 传输，不需要真实账号。
 
 ### 2. 创建私有配置
 
@@ -92,11 +92,21 @@ python3 pikpak_auto_relay.py --daemon   # 前台持续运行，实际操作 qB
 | `local` | `url`、`username`、`password`、`data_dir` 和展示名 `name`。`data_dir` 为空时随工作区。边车固定 `127.0.0.1 → 127.0.0.1`。 |
 | `remote` | 可省略或设 `enabled: false`。状态键始终为 `local` / `remote`，显示名可自定义，不参与文件路径构造。 |
 | `webdav` | `url` 默认 `https://dav.mypikpak.com`，另填 WebDAV 专用凭证。其他服务需具备相同的目录和 Range 语义。 |
+| `ban_cheating_peers` | 默认 `false`，只在当前任务过滤疑似异常节点。设为 `true` 后还会调用 qB 的全局 `banPeers`，详见下文。 |
 | `protected_hashes` | 不参与调度的完整 v1 哈希数组。已记录的保护项也会保留在工作区状态中。 |
 | `ai` | 同时设置 `enabled: true`、`base_url`、`api_key` 才启用；`model` 须支持图片及 JSON 响应。基址如 `https://api.example.org/v1`，代码追加 `/chat/completions`。 |
 | `delete_remote_on_graduation` | 默认为 `false`。开启后还需运行同配置的 WebSeed 网关。毕业证据和已验证目录通过检查后会删除整个云目录，包括其中额外文件。勿与其他用途共用目录。 |
 
 凭证环境变量优先于 JSON：`CLOUD2QB_LOCAL_USER` / `CLOUD2QB_LOCAL_PASSWORD`、`CLOUD2QB_REMOTE_USER` / `CLOUD2QB_REMOTE_PASSWORD`、`CLOUD2QB_WEBDAV_USER` / `CLOUD2QB_WEBDAV_PASSWORD`、`CLOUD2QB_AI_API_KEY`。不要将真实凭证写入示例、命令行、日志或 Git。
+
+### 节点进度异常检测
+
+调度器按任务、按 IP 汇总各连接的增量上传，双机同时上报时取较高进度。首次观察建立基线，不拿升级前累计的流量判定异常。仅当对方当前进度大于 0 且低于 99.5% 时检查：
+
+- **进度倒退（`rewind`）**：基线后已上传至少 64 MiB，当前进度比历史最高值低 **超过 2.5 个百分点**。换端口重连也会检查。
+- **上传与进度不符（`ratio-cheat`）**：基线后已上传至少 256 MiB，按最高进度估算的新增数据量加上 32 MiB 容差，仍不足上传量的 25%。
+
+命中后记一条掩码 IP 的 `PBH-FILTER` 日志，不再计入有效等待者、领跑集群或后续消费反馈，并撤销该 IP 的毕业计数。实际上传字节仍保留在账本中。**过滤不等于阻止 qB 上传**。共享出口、客户端延迟上报可能导致误判，建议先看日志。开启自动封禁后，会在观察到该 IP 的每个 qB 实例上分别封禁，影响该实例的所有种子；失败 60 秒后若仍在线再试。关闭开关不会撤销已有封禁。
 
 ### 双机部署
 

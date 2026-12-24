@@ -114,6 +114,7 @@ def buyers(a, samples, torrents, now):
                 not policy.legitimate(p)
                 or not 0.01 <= p["progress"] < 1
                 or ip not in a["volunteers"]
+                or a["volunteers"][ip].get("cheater")
             ):
                 continue
             progress, ready = live.get(ip, (0, False))

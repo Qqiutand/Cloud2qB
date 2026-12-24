@@ -29,6 +29,7 @@ STATE_DIR = WORKSPACE / "relay"
 TORRENTS_DIR = WORKSPACE / "torrents"
 TOKEN_PATH = STATE_DIR / "pikpak_webseed_token"
 TRIAGE_CACHE = STATE_DIR / "swarm_triage.json"
+BAN_CHEATING_PEERS = settings.get("ban_cheating_peers") is True
 DELETE_REMOTE = settings.get("delete_remote_on_graduation") is True
 PROTECTED_HASHES = {h.lower() for h in settings.get("protected_hashes", [])}
 if any(len(h) != 40 or set(h) - set("0123456789abcdef") for h in PROTECTED_HASHES):

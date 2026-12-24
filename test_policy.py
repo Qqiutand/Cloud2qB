@@ -437,3 +437,88 @@ class SharedLimit(unittest.TestCase):
             self.assertEqual(merge(h, root, [job], [job], [2, 0, 2]), 1)
             self.assertEqual(dst.read_bytes(), b"keepgoodmore")
             self.assertEqual(merge(h, root, [job], [job], [2, 2, 2]), 0)
+
+
+class PeerRules(unittest.TestCase):
+    def test_pbh_progress_cheat_and_rewind(self):
+        a = dict(torrent_size_bytes=10 * p.GIB, fast=True, window=15)
+        frozen, rewind = "192.0.2.1", "192.0.2.2"
+        p.initialize(a, {"local": {"a": peer(frozen, 0.40), "b": peer(rewind, 0.60)}}, 0)
+        samples = {"local": {"a": peer(frozen, 0.40, 300 * p.MIB), "b": peer(rewind, 0.60, 80 * p.MIB)}}
+        p.observe(a, samples, 10)
+        self.assertIn("ratio-cheat", a["volunteers"][frozen]["cheater"])
+        self.assertNotIn("cheater", a["volunteers"][rewind])
+        self.assertEqual((a["live_real"], a["live_cn"]), (1, 1))
+        relay.flow.buyers(a, samples, {"local": {}}, 10)
+        self.assertEqual(set(a["buyers"]), {rewind})
+        p.observe(a, {"local": {"new": peer(rewind, 0.55, 10 * p.MIB)}}, 20)
+        self.assertIn("rewind", a["volunteers"][rewind]["cheater"])
+        self.assertEqual((a["live_real"], a["live_cn"]), (0, 0))
+        self.assertEqual(a["empty_since"], 20)
+
+    def test_thresholds_and_near_completion(self):
+        for sent, peak, progress, expected in [
+            (64 * p.MIB - 1, 0.6, 0.55, None),
+            (64 * p.MIB, 0.6, 0.575, None),
+            (64 * p.MIB, 0.6, 0.574, "rewind"),
+            (256 * p.MIB - 1, 0.5, 0.5, None),
+            (256 * p.MIB, 0.5, 0.5, "ratio-cheat"),
+            (256 * p.MIB, 0.5, 0.53125, None),  # 32 MiB gain + 32 MiB tolerance
+            (256 * p.MIB, 0.995, 0.995, None),
+            (256 * p.MIB, 0.5, 0.0, None),
+        ]:
+            with self.subTest(sent=sent, peak=peak, progress=progress):
+                rec = dict(uploaded=sent, cheat_base_up=0, first_prog=peak, max_prog=peak)
+                reason = p.progress_violation(rec, progress, p.GIB)
+                self.assertEqual(reason and reason.split("(")[0], expected)
+
+    def test_legacy_baseline_and_two_receiver_peak(self):
+        ip = "192.0.2.3"
+        rec = dict(first_prog=0.6, max_prog=0.6, uploaded=p.GIB)
+        a = dict(torrent_size_bytes=10 * p.GIB, volunteers={ip: rec})
+        p.initialize(a, {"local": {"one": peer(ip, 0.6)}}, 0)
+        self.assertEqual(rec["cheat_base_up"], p.GIB)
+        samples = {"local": {"one": peer(ip, 0.5, 128 * p.MIB)},
+                   "remote": {"two": peer(ip, 0.62, 128 * p.MIB)}}
+        p.observe(a, samples, 10)
+        self.assertNotIn("cheater", rec)
+        self.assertEqual(a["live_real"], 1)
+        self.assertEqual(rec["uploaded"], p.GIB + 256 * p.MIB)
+
+    def test_rewind_revokes_graduation_and_cannot_requalify(self):
+        ip = "192.0.2.4"
+        a = dict(torrent_size_bytes=p.GIB)
+        p.initialize(a, {"local": {"one": peer(ip, 0.8)}}, 0)
+        p.observe(a, {"local": {"one": peer(ip, 1, 128 * p.MIB)}}, 10)
+        self.assertEqual(a["graduated_count"], 1)
+        p.observe(a, {"local": {"one": peer(ip, 0.8, 128 * p.MIB)}}, 20)
+        p.observe(a, {"local": {"one": peer(ip, 1, 256 * p.MIB)}}, 30)
+        self.assertNotIn("graduated_ts", a["volunteers"][ip])
+        self.assertEqual((a["online"], a["stable"], a["graduated_count"], a["graduated_ready"]), (0, 0, 0, 0))
+        self.assertEqual(a["last_progress_ts"], 10)
+        self.assertEqual(a["domestic_bytes"], 256 * p.MIB)
+
+    def test_filter_and_optional_per_receiver_bans(self):
+        d = relay.QuantifiedRelayDaemon.__new__(relay.QuantifiedRelayDaemon)
+        d.local, d.remote = Mock(), Mock()
+        d.remote.post_form.side_effect = [TimeoutError(), None]
+        ip = "198.51.100.7"
+        rec = dict(cheater="rewind")
+        a = dict(btih="a" * 40, volunteers={ip: rec})
+        good = peer("192.0.2.8", 0.4)
+        samples = {"local": {ip + ":1": peer(ip, 0.5), ip + ":2": peer(ip, 0.5), "good": good},
+                   "remote": {ip + ":3": peer(ip, 0.5)}}
+        with patch.object(relay, "log") as log:
+            with patch.object(relay.config, "BAN_CHEATING_PEERS", False):
+                clean = d.filter_flagged_peers(a, samples, 10)
+                self.assertEqual(clean, {"local": {"good": good}, "remote": {}})
+                d.local.post_form.assert_not_called()
+                d.remote.post_form.assert_not_called()
+            with patch.object(relay.config, "BAN_CHEATING_PEERS", True):
+                for t in (20, 30, 80, 90):
+                    self.assertEqual(d.filter_flagged_peers(a, samples, t), clean)
+            self.assertNotIn(ip, str(log.call_args_list))
+        d.local.post_form.assert_called_once_with("/api/v2/transfer/banPeers", {"peers": f"{ip}:1|{ip}:2"})
+        self.assertEqual(d.remote.post_form.call_count, 2)
+        d.remote.post_form.assert_called_with("/api/v2/transfer/banPeers", {"peers": ip + ":3"})
+        self.assertEqual(rec["banned_on"], {"local": 20, "remote": 80})
