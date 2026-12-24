@@ -1,0 +1,18 @@
+# Example for systemd --user. Adjust the checkout and interpreter paths first.
+[Unit]
+Description=Cloud2qB rescue scheduler
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Cloud2qB
+Environment=CLOUD2QB_CONFIG=%h/.config/cloud2qb/config.json
+ExecStart=%h/Cloud2qB/.venv/bin/python3 -B -u %h/Cloud2qB/pikpak_auto_relay.py --daemon
+Restart=on-failure
+RestartSec=30s
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

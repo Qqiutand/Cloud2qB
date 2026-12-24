@@ -1,0 +1,6 @@
+# Python 3.10+; distribution packages with Python bindings also work.
+libtorrent>=2.1,<3
+Pillow>=10
+
+# Optional floating HUD only: pip install PySide6
+# PySide6>=6.5
